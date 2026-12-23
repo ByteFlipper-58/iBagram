@@ -133,14 +133,9 @@ class ClipMoreSheet(
         setApplyTopPadding(false)
         setApplyBottomPadding(false)
         useBackgroundTopPadding = false
-        drawNavigationBar = false
-        drawDoubleNavigationBar = false
-        doNotOverlayNavigationBar = true
-        behindKeyboardColorKey = -1
-        behindKeyboardColor = Color.TRANSPARENT
-        navBarColorKey = -1
-        navBarColor = Color.TRANSPARENT
-        setOverlayNavBarColor(Color.TRANSPARENT)
+        doNotOverlayNavigationBar = false
+        behindKeyboardColorKey = Theme.key_dialogBackground
+        fixNavigationBarKey(Theme.key_dialogBackground)
         setBackgroundColor(Color.TRANSPARENT)
         smoothKeyboardAnimationEnabled = true
 
@@ -148,7 +143,7 @@ class ClipMoreSheet(
         cardContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
-            setPadding(0, dp(8), 0, dp(10))
+            setPadding(0, dp(8), 0, dp(4))
             background = GradientDrawable().apply {
                 setColor(dialogBgColor)
                 cornerRadii = floatArrayOf(cornerPx, cornerPx, cornerPx, cornerPx, 0f, 0f, 0f, 0f)
@@ -253,11 +248,14 @@ class ClipMoreSheet(
         val contactsContainer = FrameLayout(context)
         contactsAdapter = ContactsAdapter()
 
-        val contactsList = RecyclerListView(context, this.resourcesProvider).apply {
+        val contactsList = object : RecyclerListView(context, this.resourcesProvider) {
+            override fun canHighlightChildAt(child: View, x: Float, y: Float): Boolean = false
+        }.apply {
             layoutManager = LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
             overScrollMode = View.OVER_SCROLL_NEVER
             clipToPadding = false
             setPadding(dp(8), dp(2), dp(8), dp(2))
+            setSelectorType(9)
             setSelectorDrawableColor(0)
             setInstantClick(true)
             adapter = contactsAdapter
@@ -345,16 +343,19 @@ class ClipMoreSheet(
         val divider = View(context).apply {
             setBackgroundColor(getThemedColor(Theme.key_dialogShadowLine))
         }
-        cardContainer.addView(divider, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, maxOf(1, AndroidUtilities.getShadowHeight()), 16f, 4f, 16f, 10f))
+        cardContainer.addView(divider, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, maxOf(1, AndroidUtilities.getShadowHeight()), 16f, 4f, 16f, 8f))
 
-        // Bottom row: horizontal actions carousel with generous tile width so every label fits cleanly
+        // Bottom row: horizontal actions carousel with circular icon ripple only (no square row selector)
         val actionTiles = buildActions()
         actionsAdapter = ActionsAdapter(actionTiles)
-        val actionsList = RecyclerListView(context, this.resourcesProvider).apply {
+        val actionsList = object : RecyclerListView(context, this.resourcesProvider) {
+            override fun canHighlightChildAt(child: View, x: Float, y: Float): Boolean = false
+        }.apply {
             layoutManager = LinearLayoutManager(context, LinearLayoutManager.HORIZONTAL, false)
             overScrollMode = View.OVER_SCROLL_NEVER
             clipToPadding = false
-            setPadding(dp(8), 0, dp(8), dp(4))
+            setPadding(dp(8), 0, dp(8), 0)
+            setSelectorType(9)
             setSelectorDrawableColor(0)
             setInstantClick(true)
             adapter = actionsAdapter
@@ -364,33 +365,15 @@ class ClipMoreSheet(
                 actionTiles[position].onClick?.invoke()
             }
         }
-        cardContainer.addView(actionsList, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 94))
-
-        // Floating wrapper that keeps the 4-corner rounded sheet cleanly above the navigation bar or keyboard
-        val floatingWrapper = object : FrameLayout(context) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val desiredBottomPad = dp(10) + if (keyboardHeight > 0) 0 else getBottomInset()
-                if (cardContainer.paddingBottom != desiredBottomPad) {
-                    cardContainer.setPadding(0, dp(8), 0, desiredBottomPad)
-                }
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-            }
-        }.apply {
-            clipChildren = false
-            clipToPadding = false
-            addView(
-                cardContainer,
-                LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.BOTTOM, 0f, 0f, 0f, 0f),
-            )
-        }
+        cardContainer.addView(actionsList, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 82))
 
         updateSelectionUi(animated = false)
-        setCustomView(floatingWrapper)
+        setCustomView(cardContainer)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Strip BottomSheet's default flat-bottom 9-patch shadow so the 4-corner rounded card floats cleanly
+        // Strip BottomSheet's default 9-patch shadow while letting BottomSheet draw the Edge-to-Edge nav bar seamlessly
         backgroundPaddingLeft = 0
         backgroundPaddingTop = 0
         containerView?.apply {
@@ -400,6 +383,7 @@ class ClipMoreSheet(
             clipToPadding = false
         }
         container?.clipChildren = false
+        fixNavigationBarKey(Theme.key_dialogBackground)
     }
 
     private fun createHeaderCircleButton(context: Context, iconRes: Int, iconSizeDp: Int): FrameLayout =
