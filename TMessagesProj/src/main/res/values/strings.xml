@@ -12021,6 +12021,16 @@
     <string name="ClipsBlacklistChannelFallback">Channel #%1$d</string>
     <string name="ClipsBlacklistAdded">**%1$s** added to Clips blacklist</string>
     <string name="ClipsBlacklistPickerAllAdded">All channels are already blacklisted</string>
+    <string name="IBagramUpdateTitle">Update iBagram</string>
+    <string name="IBagramUpdateSection">Updates</string>
+    <string name="IBagramUpdateAutoCheck">Auto-Check for Updates</string>
+    <string name="IBagramUpdateAutoCheckInfo">Automatically check GitHub Releases for new versions of iBagram.</string>
+    <string name="IBagramUpdateCheckNow">Check for Updates</string>
+    <string name="IBagramUpdateChecking">Checking…</string>
+    <string name="IBagramUpdateAvailableBadge">v%1$s available</string>
+    <string name="IBagramUpdateReadyBadge">Ready to install</string>
+    <string name="IBagramUpdateCheckFailed">Could not check for updates</string>
+    <string name="IBagramUpdateDownloadFailed">Failed to download update</string>
     <string name="NewsCompact">Compact</string>
     <string name="NewsExpanded">Expanded</string>
     <string name="NewsExpandPost">Expand</string>

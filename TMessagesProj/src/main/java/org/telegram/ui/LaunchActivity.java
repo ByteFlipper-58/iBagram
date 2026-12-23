@@ -6135,13 +6135,14 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
     private boolean firstAppUpdateCheck = true;
     public void checkAppUpdate(boolean force, Browser.Progress progress) {
-        if (!ApplicationLoader.isStandaloneBuild() && !ApplicationLoader.isBetaBuild()) {
+        final boolean customUpdate = ApplicationLoader.applicationLoaderInstance.isCustomUpdate();
+        if (!ApplicationLoader.isStandaloneBuild() && !ApplicationLoader.isBetaBuild() && !customUpdate) {
             return;
         }
-        if (!force && !BuildVars.CHECK_UPDATES) {
+        if (!force && !BuildVars.CHECK_UPDATES && !customUpdate) {
             return;
         }
-        if (ApplicationLoader.applicationLoaderInstance.isCustomUpdate()) {
+        if (customUpdate) {
             final BetaUpdate prevUpdate = ApplicationLoader.applicationLoaderInstance.getUpdate();
             final boolean first = firstAppUpdateCheck;
             firstAppUpdateCheck = false;

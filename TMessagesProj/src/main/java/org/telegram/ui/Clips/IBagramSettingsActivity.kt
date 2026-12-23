@@ -2,19 +2,36 @@ package org.telegram.ui.Clips
 
 import android.content.Context
 import android.view.View
+import org.telegram.messenger.ApplicationLoader
+import org.telegram.messenger.LocaleController
 import org.telegram.messenger.LocaleController.getString
+import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.R
 import org.telegram.ui.ActionBar.Theme
 import org.telegram.ui.Cells.TextCheckCell
+import org.telegram.ui.Components.BulletinFactory
 import org.telegram.ui.Components.RecyclerListView
 import org.telegram.ui.Components.UItem
 import org.telegram.ui.Components.UniversalAdapter
 import org.telegram.ui.Components.UniversalFragment
 import org.telegram.ui.Components.UniversalRecyclerView
+import org.telegram.ui.IBagram.IBagramUpdaterController
 
-class IBagramSettingsActivity : UniversalFragment() {
+class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.NotificationCenterDelegate {
 
     override fun useSimpleActionBar(): Boolean = true
+
+    override fun onFragmentCreate(): Boolean {
+        NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.appUpdateAvailable)
+        NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.appUpdateLoading)
+        return super.onFragmentCreate()
+    }
+
+    override fun onFragmentDestroy() {
+        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.appUpdateAvailable)
+        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.appUpdateLoading)
+        super.onFragmentDestroy()
+    }
 
     override fun createView(context: Context): View {
         setHasOwnBackground(true)
@@ -61,11 +78,40 @@ class IBagramSettingsActivity : UniversalFragment() {
             )
         )
         items.add(UItem.asButton(ID_BLACKLIST, getString(R.string.ClipsBlacklistTitle), blacklistBadge))
+        items.add(UItem.asShadow(null))
+
+        val updater = IBagramUpdaterController.getInstance()
+        val pendingUpdate = updater.getUpdate()
+        val updateBadge = when {
+            updater.isChecking -> getString(R.string.IBagramUpdateChecking)
+            updater.isDownloading -> LocaleController.formatString(
+                R.string.AppUpdateDownloading,
+                (updater.downloadingProgressValue * 100f).toInt(),
+            )
+            updater.getDownloadedFile() != null -> getString(R.string.IBagramUpdateReadyBadge)
+            pendingUpdate != null -> LocaleController.formatString(
+                R.string.IBagramUpdateAvailableBadge,
+                pendingUpdate.version,
+            )
+            else -> "v${updater.currentInstalledVersion}"
+        }
+
+        items.add(UItem.asHeader(getString(R.string.IBagramUpdateSection)))
+        items.add(
+            CheckWithDescriptionRow.of(
+                id = ID_AUTO_CHECK_UPDATES,
+                title = getString(R.string.IBagramUpdateAutoCheck),
+                description = getString(R.string.IBagramUpdateAutoCheckInfo),
+                checked = updater.isAutoCheckEnabled,
+            )
+        )
+        items.add(UItem.asButton(ID_CHECK_UPDATES, getString(R.string.IBagramUpdateCheckNow), updateBadge))
         items.add(UItem.asShadow(getString(R.string.IBagramSettingsFooter)))
     }
 
     override fun onClick(item: UItem, view: View, position: Int, x: Float, y: Float) {
         val prefs = ClipsPreferences.getInstance(currentAccount)
+        val updater = IBagramUpdaterController.getInstance()
         when (item.id) {
             ID_EXCLUDE_ARCHIVED -> {
                 prefs.isExcludeArchivedEnabled = !prefs.isExcludeArchivedEnabled
@@ -80,10 +126,54 @@ class IBagramSettingsActivity : UniversalFragment() {
                 listView.adapter.update(true)
             }
             ID_BLACKLIST -> presentFragment(ClipsBlacklistActivity())
+            ID_AUTO_CHECK_UPDATES -> {
+                updater.isAutoCheckEnabled = !updater.isAutoCheckEnabled
+                listView.adapter.update(true)
+            }
+            ID_CHECK_UPDATES -> {
+                val pending = updater.getUpdate()
+                if (pending != null && !updater.isDownloading) {
+                    parentActivity?.let { activity ->
+                        ApplicationLoader.applicationLoaderInstance.showCustomUpdateAppPopup(activity, pending, currentAccount)
+                    }
+                    return
+                }
+                if (updater.isChecking || updater.isDownloading) return
+                updater.checkForUpdateWithResult(force = true) { result ->
+                    if (isFinishing) return@checkForUpdateWithResult
+                    listView?.adapter?.update(true)
+                    when (result) {
+                        IBagramUpdaterController.CheckResult.UPDATE_AVAILABLE -> {
+                            val found = updater.getUpdate()
+                            val activity = parentActivity
+                            if (found != null && activity != null) {
+                                ApplicationLoader.applicationLoaderInstance.showCustomUpdateAppPopup(activity, found, currentAccount)
+                            }
+                        }
+                        IBagramUpdaterController.CheckResult.UP_TO_DATE -> {
+                            BulletinFactory.of(this)
+                                .createSimpleBulletin(R.raw.chats_infotip, getString(R.string.YourVersionIsLatest))
+                                .show()
+                        }
+                        IBagramUpdaterController.CheckResult.FAILED -> {
+                            BulletinFactory.of(this)
+                                .createErrorBulletin(getString(R.string.IBagramUpdateCheckFailed))
+                                .show()
+                        }
+                    }
+                }
+                listView?.adapter?.update(true)
+            }
         }
     }
 
     override fun onLongClick(item: UItem, view: View, position: Int, x: Float, y: Float): Boolean = false
+
+    override fun didReceivedNotification(id: Int, account: Int, vararg args: Any?) {
+        if (id == NotificationCenter.appUpdateAvailable || id == NotificationCenter.appUpdateLoading) {
+            listView?.adapter?.update(true)
+        }
+    }
 
     override fun onResume() {
         super.onResume()
@@ -147,5 +237,7 @@ class IBagramSettingsActivity : UniversalFragment() {
         private const val ID_SHOW_SENSITIVE = 2
         private const val ID_AUTO_SCROLL = 3
         private const val ID_BLACKLIST = 4
+        private const val ID_AUTO_CHECK_UPDATES = 5
+        private const val ID_CHECK_UPDATES = 6
     }
 }

@@ -333,4 +333,14 @@
     <string name="ClipsBlacklistChannelFallback">Канал #%1$d</string>
     <string name="ClipsBlacklistAdded">Канал **%1$s** добавлен в чёрный список клипов</string>
     <string name="ClipsBlacklistPickerAllAdded">Все каналы уже в чёрном списке</string>
+    <string name="IBagramUpdateTitle">Обновить iBagram</string>
+    <string name="IBagramUpdateSection">Обновления</string>
+    <string name="IBagramUpdateAutoCheck">Автопроверка обновлений</string>
+    <string name="IBagramUpdateAutoCheckInfo">Автоматически проверять наличие новых версий iBagram на GitHub Releases.</string>
+    <string name="IBagramUpdateCheckNow">Проверить обновления</string>
+    <string name="IBagramUpdateChecking">Проверка…</string>
+    <string name="IBagramUpdateAvailableBadge">Доступна %1$s</string>
+    <string name="IBagramUpdateReadyBadge">Готово к установке</string>
+    <string name="IBagramUpdateCheckFailed">Не удалось проверить обновления</string>
+    <string name="IBagramUpdateDownloadFailed">Не удалось загрузить обновление</string>
 </resources>
