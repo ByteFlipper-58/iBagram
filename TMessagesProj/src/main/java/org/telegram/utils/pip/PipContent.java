@@ -56,6 +56,32 @@ public interface PipContent {
         return false;
     }
 
+    /** Corner radius of the rectangular floating window in dp. */
+    default float getFloatingCornerRadiusDp() {
+        return 10f;
+    }
+
+    /** Show previous/next clip switch controls in the floating window. */
+    default boolean hasClipSwitchControls() {
+        return false;
+    }
+
+    /** Switch to the next clip while in the floating window. */
+    default void onSwitchNextClip() {}
+
+    /** Switch to the previous clip while in the floating window. */
+    default void onSwitchPrevClip() {}
+
+    /** Expand back to primary UI on double-tap instead of seeking. */
+    default boolean expandOnDoubleTap() {
+        return false;
+    }
+
+    /** Switch clips via vertical swipe fling directly inside the floating window. */
+    default boolean supportsVerticalClipSwipe() {
+        return false;
+    }
+
     /* Playback */
 
     /** Floating window shows play/pause, progress and seek gestures. */

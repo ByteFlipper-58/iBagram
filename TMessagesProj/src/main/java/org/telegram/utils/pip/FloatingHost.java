@@ -797,6 +797,14 @@ final class FloatingHost {
         }
     }
 
+    private void resetDismissControlsTimer() {
+        if (postedDismissControls) {
+            AndroidUtilities.cancelRunOnUIThread(dismissControlsCallback);
+        }
+        postedDismissControls = true;
+        AndroidUtilities.runOnUIThread(dismissControlsCallback, 2500);
+    }
+
     private boolean canSeek() {
         if (!content.hasPlaybackControls()) {
             return false;
@@ -1002,6 +1010,10 @@ final class FloatingHost {
 
             @Override
             public boolean onDoubleTap(@NonNull MotionEvent e) {
+                if (content.expandOnDoubleTap()) {
+                    session.expand();
+                    return true;
+                }
                 return onDoubleTapSeek(e);
             }
 
@@ -1017,6 +1029,9 @@ final class FloatingHost {
             public boolean hasDoubleTap(MotionEvent e) {
                 // must not depend on canLongClick: it is reset on ACTION_UP before the detector runs,
                 // which would confirm the single tap twice (on up and on the TAP timeout)
+                if (!isRound && !isDismissing && content.expandOnDoubleTap()) {
+                    return true;
+                }
                 return !isRound && !isDismissing && !isVideoCompleted && canSeek();
             }
 
@@ -1026,6 +1041,24 @@ final class FloatingHost {
                     && (velocityX < 0) == (pipX + pipWidth / 2f < AndroidUtilities.displaySize.x / 2f)) {
                     slideOutAndDismiss();
                     return true;
+                }
+                if (!isRound && content.supportsVerticalClipSwipe() && e1 != null) {
+                    float dx = Math.abs(e2.getRawX() - e1.getRawX());
+                    if (Math.abs(velocityY) > dp(750) && Math.abs(velocityY) > Math.abs(velocityX) * 1.6f && dx < dp(42)) {
+                        pipXSpring.setStartValue(pipX).getSpring().setFinalPosition(snapX(startPipX, pipWidth));
+                        pipXSpring.start();
+                        pipYSpring.setStartValue(pipY).getSpring().setFinalPosition(clampY(startPipY, pipHeight));
+                        pipYSpring.start();
+                        try {
+                            contentFrameLayout.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK, android.view.HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
+                        } catch (Throwable ignored) {}
+                        if (velocityY < 0) {
+                            content.onSwitchNextClip();
+                        } else {
+                            content.onSwitchPrevClip();
+                        }
+                        return true;
+                    }
                 }
                 if (isScrolling && !isScrollDisallowed) {
                     pipXSpring.setStartVelocity(velocityX)
@@ -1161,7 +1194,7 @@ final class FloatingHost {
         if (isRound) {
             contentFrameLayout.setOutlineProvider(ViewOutlineProviderImpl.BOUNDS_OVAL);
         } else {
-            contentFrameLayout.setOutlineProvider(ViewOutlineProviderImpl.boundsWithPaddingRoundRect(0, dp(ROUNDED_CORNERS_DP)));
+            contentFrameLayout.setOutlineProvider(ViewOutlineProviderImpl.boundsWithPaddingRoundRect(0, dp(content.getFloatingCornerRadiusDp())));
             ThemeBind.backgroundColor(contentFrameLayout, Theme.key_voipgroup_actionBar);
         }
         contentFrameLayout.setClipToOutline(true);
@@ -1241,6 +1274,32 @@ final class FloatingHost {
         playPauseButton.setOnClickListener(v -> togglePlayback());
         playPauseButton.setVisibility(content.hasPlaybackControls() ? View.VISIBLE : View.GONE);
         controlsView.addView(playPauseButton, LayoutHelper.createFrame(buttonSize, buttonSize, Gravity.CENTER));
+
+        if (content.hasClipSwitchControls()) {
+            final int switchSize = 34;
+            final int switchPad = dp(6);
+            final ImageView prevClipButton = new ImageView(context);
+            prevClipButton.setImageResource(R.drawable.clips_pip_prev_24);
+            prevClipButton.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            prevClipButton.setPadding(switchPad, switchPad, switchPad, switchPad);
+            prevClipButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(switchSize), 0x66000000, 0x88333333));
+            prevClipButton.setOnClickListener(v -> {
+                resetDismissControlsTimer();
+                content.onSwitchPrevClip();
+            });
+            controlsView.addView(prevClipButton, LayoutHelper.createFrame(switchSize, switchSize, Gravity.CENTER, 0, -44, 0, 0));
+
+            final ImageView nextClipButton = new ImageView(context);
+            nextClipButton.setImageResource(R.drawable.clips_pip_next_24);
+            nextClipButton.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            nextClipButton.setPadding(switchPad, switchPad, switchPad, switchPad);
+            nextClipButton.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(switchSize), 0x66000000, 0x88333333));
+            nextClipButton.setOnClickListener(v -> {
+                resetDismissControlsTimer();
+                content.onSwitchNextClip();
+            });
+            controlsView.addView(nextClipButton, LayoutHelper.createFrame(switchSize, switchSize, Gravity.CENTER, 0, 44, 0, 0));
+        }
 
         videoProgressView = new VideoProgressView(context);
         videoProgressView.setVisibility(content.hasPlaybackControls() ? View.VISIBLE : View.GONE);

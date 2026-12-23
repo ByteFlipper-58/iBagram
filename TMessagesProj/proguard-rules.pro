@@ -97,3 +97,5 @@
 # Use -keep to explicitly keep any other classes shrinking would remove
 #-dontoptimize
 #-dontobfuscate
+-keep class * extends org.telegram.ui.Components.UItem$UItemFactory { *; }
+-keep class org.telegram.ui.Clips.**$Companion { *; }

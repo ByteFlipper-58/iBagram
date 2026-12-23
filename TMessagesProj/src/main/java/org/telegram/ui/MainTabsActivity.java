@@ -10,6 +10,7 @@ import android.animation.Animator;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.drawable.ShapeDrawable;
@@ -61,6 +62,7 @@ import org.telegram.ui.ActionBar.EdgeToEdgeSupportMode;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.ActionBar.ThemeDescription;
+import org.telegram.ui.Clips.ClipsActivity;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
@@ -76,6 +78,7 @@ import org.telegram.ui.Components.blur3.BlurredBackgroundWithFadeDrawable;
 import org.telegram.ui.Components.blur3.RenderNodeWithHash;
 import org.telegram.ui.Components.blur3.capture.IBlur3Hash;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
+import org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundProvider;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
 import org.telegram.utils.glass.GlassEngine;
 import org.telegram.utils.glass.GlassSettings;
@@ -95,7 +98,7 @@ import me.vkryl.android.animator.FactorAnimator;
 
 public class MainTabsActivity extends ViewPagerActivity implements NotificationCenter.NotificationCenterDelegate, FactorAnimator.Target {
 
-    public static final int TABS_COUNT = 4;
+    public static final int TABS_COUNT = 5;
     /**
      * The first two pages follow the news_feed app config: News, Chats when it lets this user have News; Chats, Contacts
      * when it doesn't. The app starts at Chats either way ({@link #getStartPosition}).
@@ -106,25 +109,28 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     private int positionNewsOrContacts() {
         return newsTabShown ? 0 : 1;
     }
+    private static final int POSITION_CLIPS = 2;
     /** Settings, or Calls when the user asked for that tab; with News there is no Calls tab. */
-    private static final int POSITION_CALLS_OR_SETTINGS = 2;
-    private static final int POSITION_PROFILE = 3;
+    private static final int POSITION_CALLS_OR_SETTINGS = 3;
+    private static final int POSITION_PROFILE = 4;
 
     private static final int INDEX_CHATS = 0;
     private static final int INDEX_NEWS = 1;
-    private static final int INDEX_CONTACTS = 2;
-    private static final int INDEX_SETTINGS = 3;
-    private static final int INDEX_CALLS = 4;
-    private static final int INDEX_PROFILE = 5;
+    private static final int INDEX_CLIPS = 2;
+    private static final int INDEX_CONTACTS = 3;
+    private static final int INDEX_SETTINGS = 4;
+    private static final int INDEX_CALLS = 5;
+    private static final int INDEX_PROFILE = 6;
 
-    /** The tabs left to right: News before Chats, Contacts after it (only one of the two is shown). */
-    private static final int[] TABS_ORDER = {INDEX_NEWS, INDEX_CHATS, INDEX_CONTACTS, INDEX_SETTINGS, INDEX_CALLS, INDEX_PROFILE};
+    /** The tabs left to right: News before Chats, Contacts after it (only one of the two is shown), then Clips. */
+    private static final int[] TABS_ORDER = {INDEX_NEWS, INDEX_CHATS, INDEX_CONTACTS, INDEX_CLIPS, INDEX_SETTINGS, INDEX_CALLS, INDEX_PROFILE};
 
     private int indexToPosition(int index) {
         switch (index) {
             case INDEX_CHATS: return positionChats();
             case INDEX_NEWS:
             case INDEX_CONTACTS: return positionNewsOrContacts();
+            case INDEX_CLIPS: return POSITION_CLIPS;
             case INDEX_SETTINGS:
             case INDEX_CALLS: return POSITION_CALLS_OR_SETTINGS;
             default: return POSITION_PROFILE;
@@ -280,11 +286,16 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         };
     }
 
+    private float getClipsVisibility() {
+        return viewPager != null ? viewPager.getPositionVisibility(POSITION_CLIPS) : 0f;
+    }
+
     private int getEstBackgroundColor() {
-        return ColorUtils.blendARGB(
+        final int base = ColorUtils.blendARGB(
                 getThemedColor(Theme.key_windowBackgroundGray),
                 getThemedColor(Theme.key_windowBackgroundWhite),
                 viewPager != null ? viewPager.getPositionVisibility(positionChats()) : 1);
+        return ColorUtils.blendARGB(base, Color.BLACK, getClipsVisibility());
     }
 
     /** The fade over the content behind the tabs; a menu's item lifted out of the content passes under it too. */
@@ -328,6 +339,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     public void onResume() {
         super.onResume();
         blur3_updateColors();
+        checkUi_clipsTabBarStyle();
         checkContactsTabBadge();
         checkUnreadCount(true);
         checkOptionalTabs();
@@ -371,11 +383,12 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         tabsView = new MainTabsLayout(context, resourceProvider);
         tabsView.setClipChildren(false);
         tabsView.setPadding(dp(DialogsActivity.MAIN_TABS_MARGIN + 4), dp(DialogsActivity.MAIN_TABS_MARGIN + 4), dp(DialogsActivity.MAIN_TABS_MARGIN + 4), dp(DialogsActivity.MAIN_TABS_MARGIN + 4));
-        tabsView.setMaxWidth(dp(328 + DialogsActivity.MAIN_TABS_MARGIN * 2));
+        tabsView.setMaxWidth(dp(368 + DialogsActivity.MAIN_TABS_MARGIN * 2));
 
         tabs = new GlassTabView[INDEX_PROFILE + 1];
         tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
         tabs[INDEX_NEWS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.NEWS, R.string.NewsTitle);
+        tabs[INDEX_CLIPS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CLIPS, R.string.MainTabsClips);
         tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
         tabs[INDEX_SETTINGS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.SETTINGS, R.string.Settings);
         tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
@@ -388,6 +401,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
         tabsView.addTabToIgnoreClick(tabs[INDEX_CHATS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_NEWS]);
+        tabsView.addTabToIgnoreClick(tabs[INDEX_CLIPS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_CONTACTS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_CALLS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_PROFILE]);
@@ -432,10 +446,12 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         iBlur3FactoryGlass.setSourceRootView(viewPositionWatcher, contentView);
         iBlur3FactoryGlass.setLiquidGlassEffectAllowed(true);
 
-        tabsViewBackground = iBlur3FactoryGlass.create(tabsView, BlurredBackgroundProviderImpl.mainTabs(resourceProvider));
+        clipsDarkProvider = new DarkBlendBlurredBackgroundProvider(BlurredBackgroundProviderImpl.mainTabs(resourceProvider));
+        tabsViewBackground = iBlur3FactoryGlass.create(tabsView, clipsDarkProvider);
         tabsViewBackground.setRadius(dp(DialogsActivity.MAIN_TABS_HEIGHT / 2f));
         tabsViewBackground.setPadding(dp(DialogsActivity.MAIN_TABS_MARGIN - 0.334f));
         tabsView.setBackground(tabsViewBackground);
+        checkUi_clipsTabBarStyle();
 
         BlurredBackgroundDrawableViewFactory iBlur3FactoryFade = new BlurredBackgroundDrawableViewFactory(iBlur3SourceColor);
         iBlur3FactoryFade.setSourceRootView(viewPositionWatcher, contentView);
@@ -805,6 +821,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             selectTab(viewPager.getCurrentPosition(), true);
             setGestureSelectedOverride(0, false);
         }
+        checkUi_clipsTabBarStyle();
         blur3_invalidateBlur();
 
         if (viewPager != null) {
@@ -816,6 +833,14 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             if (pendingFolderId != null && currentPosition == positionChats() && dialogsActivity != null) {
                 dialogsActivity.scrollToFolder(pendingFolderId);
                 pendingFolderId = null;
+            }
+            if (pendingClipsIndex >= 0 && currentPosition == POSITION_CLIPS) {
+                final FragmentState state = fragmentsArr.get(POSITION_CLIPS);
+                if (state != null && state.fragment instanceof ClipsActivity) {
+                    ((ClipsActivity) state.fragment).focusClip(pendingClipsTab, pendingClipsIndex);
+                    pendingClipsIndex = -1;
+                    pendingClipsTab = -1;
+                }
             }
         }
         if (optionalTabsPending) {
@@ -837,6 +862,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             }
         }
 
+        checkUi_clipsTabBarStyle();
         checkUi_fadeView();
         blur3_invalidateBlur();
         contentView.invalidate();
@@ -854,6 +880,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     }
 
     private DialogsActivity dialogsActivity;
+    private int pendingClipsTab = -1;
+    private int pendingClipsIndex = -1;
 
     @Override
     public boolean onBackPressed(boolean invoked) {
@@ -893,6 +921,14 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             args.putBoolean("needFinishFragment", false);
             args.putBoolean("hasMainTabs", true);
             return new ContactsActivity(args);
+        } else if (position == POSITION_CLIPS) {
+            ClipsActivity clips = new ClipsActivity();
+            if (pendingClipsIndex >= 0) {
+                clips.focusClip(pendingClipsTab, pendingClipsIndex);
+                pendingClipsIndex = -1;
+                pendingClipsTab = -1;
+            }
+            return clips;
         } else if (position == POSITION_CALLS_OR_SETTINGS) {
             if (callsTabShown) {
                 Bundle args = new Bundle();
@@ -918,6 +954,30 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             return new ProfileActivity(args);
         }
         return null;
+    }
+
+    public void openChatsTab() {
+        if (viewPager == null) {
+            return;
+        }
+        final int pos = positionChats();
+        selectTab(pos, true);
+        viewPager.scrollToPosition(pos);
+    }
+
+    public void openClipsTab(int feedTab, int clipIndex) {
+        if (viewPager == null) {
+            return;
+        }
+        final FragmentState state = fragmentsArr.get(POSITION_CLIPS);
+        if (state != null && state.fragment instanceof ClipsActivity) {
+            ((ClipsActivity) state.fragment).focusClip(feedTab, clipIndex);
+        } else {
+            pendingClipsTab = feedTab;
+            pendingClipsIndex = clipIndex;
+        }
+        selectTab(POSITION_CLIPS, true);
+        viewPager.scrollToPosition(POSITION_CLIPS);
     }
 
     /** [NEWS-PREVIEW] A tab (News) hides the tab bar while its preview stands over the blurred screen. */
@@ -1237,7 +1297,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         final float animatedPosition = viewPager.getPositionAnimated();
         final float isProfile = 1f - MathUtils.clamp(Math.abs(POSITION_PROFILE - animatedPosition), 0, 1);
         final float hide = 1f - AndroidUtilities.getNavigationBarThirdButtonsFactor(0, 1f, navigationBarHeight);
-        float alpha = (1f - isProfile * hide) * animatorTabsVisible.getFloatValue();
+        final float clipsVisibility = getClipsVisibility();
+        float alpha = (1f - isProfile * hide) * (1f - clipsVisibility) * animatorTabsVisible.getFloatValue();
         if (tabletLayout) {
             alpha = 0.0f;
         }
@@ -1431,6 +1492,34 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         }
     }
 
+    private DarkBlendBlurredBackgroundProvider clipsDarkProvider;
+    private float lastClipsTabDarkFactor = -1f;
+
+    private void checkUi_clipsTabBarStyle() {
+        final float clipsVisibility = getClipsVisibility();
+        if (Math.abs(lastClipsTabDarkFactor - clipsVisibility) <= 0.001f) {
+            return;
+        }
+        lastClipsTabDarkFactor = clipsVisibility;
+        if (clipsDarkProvider != null) {
+            clipsDarkProvider.setDarkFactor(clipsVisibility);
+        }
+        if (tabsViewBackground != null) {
+            tabsViewBackground.updateColors();
+        }
+        if (tabsView != null) {
+            tabsView.setDarkOverlayFactor(clipsVisibility);
+            tabsView.invalidate();
+        }
+        if (tabs != null) {
+            for (GlassTabView tabView : tabs) {
+                if (tabView != null) {
+                    tabView.setDarkOverlayFactor(clipsVisibility);
+                }
+            }
+        }
+    }
+
     private void blur3_updateColors() {
         blur3_updateFadeColors();
         if (tabsViewBackground != null) {
@@ -1447,6 +1536,91 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             for (GlassTabView tabView : tabs) {
                 tabView.updateColorsLottie();
             }
+        }
+        lastClipsTabDarkFactor = -1f;
+        checkUi_clipsTabBarStyle();
+    }
+
+    private static final class DarkBlendBlurredBackgroundProvider implements BlurredBackgroundProvider {
+        private final BlurredBackgroundProvider base;
+        private float darkFactor;
+
+        DarkBlendBlurredBackgroundProvider(BlurredBackgroundProvider base) {
+            this.base = base;
+        }
+
+        void setDarkFactor(float darkFactor) {
+            this.darkFactor = MathUtils.clamp(darkFactor, 0f, 1f);
+        }
+
+        @Override
+        public int getShadowColor() {
+            return ColorUtils.blendARGB(base.getShadowColor(), 0x40000000, darkFactor);
+        }
+
+        @Override
+        public int getBackgroundColor() {
+            return ColorUtils.blendARGB(base.getBackgroundColor(), 0x9916161B, darkFactor);
+        }
+
+        @Override
+        public int getStrokeColorTop() {
+            return ColorUtils.blendARGB(base.getStrokeColorTop(), 0x33FFFFFF, darkFactor);
+        }
+
+        @Override
+        public int getStrokeColorBottom() {
+            return ColorUtils.blendARGB(base.getStrokeColorBottom(), 0x1AFFFFFF, darkFactor);
+        }
+
+        @Override
+        public float getStrokeWidthTop() {
+            return base.getStrokeWidthTop();
+        }
+
+        @Override
+        public float getStrokeWidthBottom() {
+            return base.getStrokeWidthBottom();
+        }
+
+        @Override
+        public float getShadowRadius() {
+            return base.getShadowRadius();
+        }
+
+        @Override
+        public float getShadowDx() {
+            return base.getShadowDx();
+        }
+
+        @Override
+        public float getShadowDy() {
+            return base.getShadowDy();
+        }
+
+        @Override
+        public int getOutlineShadowColor() {
+            return base.getOutlineShadowColor();
+        }
+
+        @Override
+        public int getOutlineColor() {
+            return base.getOutlineColor();
+        }
+
+        @Override
+        public float getOutlineWidth() {
+            return base.getOutlineWidth();
+        }
+
+        @Override
+        public float getShadowRadiusOverride() {
+            return base.getShadowRadiusOverride();
+        }
+
+        @Override
+        public float getShadowDyOverride() {
+            return base.getShadowDyOverride();
         }
     }
 

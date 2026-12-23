@@ -101,6 +101,7 @@ import org.telegram.ui.ActionBar.SimpleTextView;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Cells.SettingsSearchCell;
+import org.telegram.ui.Clips.IBagramSettingsActivity;
 import org.telegram.ui.Components.AlertsCreator;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AvatarDrawable;
@@ -787,6 +788,16 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
             items.add(UItem.asShadow(null));
         }
 
+        items.add(SettingCell.Factory.of(
+            26,
+            0xFF8E54E9,
+            0xFF4776E6,
+            R.drawable.tabs_clips_24,
+            getString(R.string.IBagramSettingsTitle),
+            getString(R.string.IBagramSettingsInfo)
+        ));
+        items.add(UItem.asShadow(null));
+
         final boolean walletAbove = getConnectionsManager().getCurrentTime() - 1791538462 < 4 * 7 * 24 * 60 * 60;
         if (walletAbove && getMessagesController().config.walletAvailable.get()) {
             final GramWallet wallet = GramWallet.getInstance(currentAccount);
@@ -946,6 +957,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 25:
                 presentSettingFragment(new WalletActivity());
+                break;
+            case 26:
+                presentSettingFragment(new IBagramSettingsActivity());
                 break;
             case 15:
                 presentSettingFragment(new PremiumPreviewFragment(PremiumPreviewFragment.FEATURES_BUSINESS, "settings"));

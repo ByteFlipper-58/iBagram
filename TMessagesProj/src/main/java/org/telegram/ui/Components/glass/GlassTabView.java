@@ -70,6 +70,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     private int colorSelected;
     private int colorSelectedText;
     private int colorDefault;
+    private float darkOverlayFactor;
     private boolean usePremiumCounter;
 
     private TabAnimation tabAnimation;
@@ -147,14 +148,25 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         }
     }
 
+    public void setDarkOverlayFactor(float factor) {
+        final float clamped = MathUtils.clamp(factor, 0f, 1f);
+        if (Math.abs(darkOverlayFactor - clamped) > 0.001f) {
+            darkOverlayFactor = clamped;
+            applyColors();
+            invalidate();
+        }
+    }
+
     @Override
     protected void dispatchDraw(@NonNull Canvas canvas) {
         final float viewWidth = hasVisualWidth ? visualWidth : getWidth();
         final float selectedFactor = hasGestureSelectedOverride ? gestureSelectedOverride : isSelectedAnimator.getFloatValue();
         if (selectedFactor > 0 && !skipDrawSelector) {
             final float alpha = AnimatorUtils.DECELERATE_INTERPOLATOR.getInterpolation(selectedFactor);
+            final int selectorColor = ColorUtils.blendARGB(colorSelected, Color.WHITE, darkOverlayFactor);
+            final float selectorAlpha = lerp(0.09f, 0.18f, darkOverlayFactor);
 
-            paintCounterBackground.setColor(Theme.multAlpha(colorSelected, 0.09f * alpha));
+            paintCounterBackground.setColor(Theme.multAlpha(selectorColor, selectorAlpha * alpha));
             tmpRectF.set(0, 0, viewWidth, getHeight());
             final float r = Math.min(tmpRectF.width(), tmpRectF.height()) / 2f;
             final float s = lerp(0.6f, 1, selectedFactor) * MathUtils.clamp(attachScale, 0, 1);
@@ -252,8 +264,11 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     private boolean needUpdateBackupViewColor;
 
     private void applyColors() {
-        final int color = ColorUtils.blendARGB(colorDefault, colorSelected, isSelectedAnimator.getFloatValue());
-        final int colorText = ColorUtils.blendARGB(colorDefault, colorSelectedText, isSelectedAnimator.getFloatValue());
+        final int baseDefault = ColorUtils.blendARGB(colorDefault, 0xB3FFFFFF, darkOverlayFactor);
+        final int baseSelected = ColorUtils.blendARGB(colorSelected, Color.WHITE, darkOverlayFactor);
+        final int baseSelectedText = ColorUtils.blendARGB(colorSelectedText, Color.WHITE, darkOverlayFactor);
+        final int color = ColorUtils.blendARGB(baseDefault, baseSelected, isSelectedAnimator.getFloatValue());
+        final int colorText = ColorUtils.blendARGB(baseDefault, baseSelectedText, isSelectedAnimator.getFloatValue());
 
         final PorterDuffColorFilter filter = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
         if (backupImageView != null && needUpdateBackupViewColor) {
@@ -338,6 +353,25 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         if (tabAnimation.iconStatic != -1) {
             imageView.setImageResource(tabAnimation.iconStatic);
             applyColors();
+            if (animated && isSelected) {
+                imageView.animate().cancel();
+                imageView.setScaleX(0.84f);
+                imageView.setScaleY(0.84f);
+                if (tabAnimation == TabAnimation.CLIPS) {
+                    imageView.setRotation(-7f);
+                }
+                imageView.animate()
+                    .scaleX(1.08f)
+                    .scaleY(1.08f)
+                    .rotation(0f)
+                    .setDuration(160)
+                    .withEndAction(() -> imageView.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(140)
+                        .start())
+                    .start();
+            }
             return;
         }
 
@@ -619,6 +653,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         NEWS(R.raw.tab_news),
         CALLS(R.raw.tab_calls),
         CHATS(R.raw.tab_chats),
+        CLIPS(TabAnimationType.STATIC, R.drawable.tabs_clips_24),
         SETTINGS(R.raw.tab_settings),
 
         CHECKLIST(R.raw.tab_checklist, R.raw.tab_checklist_reverse),

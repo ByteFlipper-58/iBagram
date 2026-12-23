@@ -162,6 +162,11 @@ android {
 
         multiDexEnabled true
 
+        def ibagramAppId = getProps("IBAGRAM_APP_ID")?.toString()?.trim()
+        def ibagramAppHash = getProps("IBAGRAM_APP_HASH")?.toString()?.trim()
+        buildConfigField "int", "APP_ID", (ibagramAppId ? ibagramAppId : "4")
+        buildConfigField "String", "APP_HASH", "\"" + (ibagramAppHash ? ibagramAppHash : "014b35b6184100b085b0d0572f9b5103") + "\""
+
         externalNativeBuild {
             cmake {
                 version '3.22.1'

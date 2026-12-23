@@ -293,11 +293,30 @@ public class MainTabsLayout extends AnimatedLinearLayout implements ItemOptions.
 
     private final Runnable restoreDrawSelector = () -> setSkipDrawSelector(false);
 
+    private float darkOverlayFactor;
     private boolean drawCustomSelector;
+
+    public void setDarkOverlayFactor(float factor) {
+        final float clamped = Math.max(0f, Math.min(1f, factor));
+        if (Math.abs(darkOverlayFactor - clamped) > 0.001f) {
+            darkOverlayFactor = clamped;
+            if (drawCustomSelector) {
+                updateSelectorPaintColor();
+                invalidate();
+            }
+        }
+    }
+
+    private void updateSelectorPaintColor() {
+        final int baseSelected = Theme.getColor(Theme.key_glass_tabSelected, resourcesProvider);
+        final int color = androidx.core.graphics.ColorUtils.blendARGB(baseSelected, android.graphics.Color.WHITE, darkOverlayFactor);
+        selectorPaint.setColor(Theme.multAlpha(color, lerp(0.09f, 0.18f, darkOverlayFactor)));
+    }
+
     private void setSkipDrawSelector(boolean skipDrawSelector) {
         drawCustomSelector = skipDrawSelector;
         if (drawCustomSelector) {
-            selectorPaint.setColor(Theme.multAlpha(Theme.getColor(Theme.key_glass_tabSelected, resourcesProvider), 0.09f));
+            updateSelectorPaintColor();
         }
         for (int a = 0, N = getChildCount(); a < N; a++) {
             final View child = getChildAt(a);

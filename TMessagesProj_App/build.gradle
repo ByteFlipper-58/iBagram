@@ -44,19 +44,18 @@ android {
         localeFilters += ["zz"]
     }
 
-    signingConfigs {
-        debug {
-            storeFile file("../TMessagesProj/config/release.keystore")
-            storePassword RELEASE_STORE_PASSWORD
-            keyAlias RELEASE_KEY_ALIAS
-            keyPassword RELEASE_KEY_PASSWORD
-        }
+    def localProps = new Properties()
+    def localPropsFile = rootProject.file('local.properties')
+    if (localPropsFile.exists()) {
+        localPropsFile.withInputStream { localProps.load(it) }
+    }
 
+    signingConfigs {
         release {
-            storeFile file("../TMessagesProj/config/release.keystore")
-            storePassword RELEASE_STORE_PASSWORD
-            keyAlias RELEASE_KEY_ALIAS
-            keyPassword RELEASE_KEY_PASSWORD
+            storeFile file(localProps.getProperty('IBAGRAM_STORE_FILE', '../TMessagesProj/config/release.keystore'))
+            storePassword localProps.getProperty('IBAGRAM_STORE_PASSWORD', RELEASE_STORE_PASSWORD)
+            keyAlias localProps.getProperty('IBAGRAM_KEY_ALIAS', RELEASE_KEY_ALIAS)
+            keyPassword localProps.getProperty('IBAGRAM_KEY_PASSWORD', RELEASE_KEY_PASSWORD)
         }
     }
 
@@ -113,6 +112,15 @@ android {
 
     sourceSets.release {
         manifest.srcFile '../TMessagesProj/config/release/AndroidManifest.xml'
+    }
+
+    splits {
+        abi {
+            enable true
+            reset()
+            include "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
+            universalApk true
+        }
     }
 
     flavorDimensions = ["minApi"]
@@ -173,8 +181,17 @@ android {
 }
 
 // Version code digit by flavor and the variant filter are in TelegramBuildAppPlugin.
-telegramApp {
-    apkName = "app.apk"
+// Output filenames include ABI (or "universal") so multi-ABI splits do not collide.
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.each { output ->
+            def abiFilter = output.filters.find {
+                it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI
+            }
+            def abiName = abiFilter != null ? abiFilter.identifier : "universal"
+            output.outputFileName.set("iBagram-${APP_VERSION_NAME}-${abiName}-${variant.buildType}.apk")
+        }
+    }
 }
 
 apply plugin: 'com.google.gms.google-services'
