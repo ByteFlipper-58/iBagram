@@ -92,6 +92,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         textView.setEllipsize(TextUtils.TruncateAt.END);
         textView.setTypeface(AndroidUtilities.bold());
         textView.setGravity(Gravity.CENTER);
+        textView.setPadding(dp(2), 0, dp(2), 0);
 
         defaultTextPaint = new TextPaint(textView.getPaint());
         addView(textView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 28.33f, 0, 0));
@@ -126,7 +127,53 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
             final float offset = (visualWidth - getMeasuredWidth()) / 2f;
             imageView.setTranslationX(offset);
             textView.setTranslationX(offset);
+            if (backupImageView != null) {
+                backupImageView.setTranslationX(offset);
+            }
         }
+    }
+
+    private boolean labelsVisible = true;
+
+    @Override
+    public void setLabelsVisible(boolean visible) {
+        if (this.labelsVisible == visible) {
+            return;
+        }
+        this.labelsVisible = visible;
+        textView.setVisibility(visible ? VISIBLE : GONE);
+        if (imageView.getVisibility() != GONE) {
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) imageView.getLayoutParams();
+            lp.width = dp(24);
+            lp.height = dp(24);
+            if (visible) {
+                lp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
+                lp.topMargin = dp(4);
+            } else {
+                lp.gravity = Gravity.CENTER;
+                lp.topMargin = 0;
+            }
+            imageView.setLayoutParams(lp);
+        }
+        if (backupImageView != null && tabAnimationBot == null) {
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) backupImageView.getLayoutParams();
+            if (visible) {
+                lp.width = dp(22);
+                lp.height = dp(22);
+                lp.gravity = Gravity.CENTER_HORIZONTAL | Gravity.TOP;
+                lp.topMargin = dp(5);
+                backupImageView.setRoundRadius(dp(11));
+            } else {
+                lp.width = dp(24);
+                lp.height = dp(24);
+                lp.gravity = Gravity.CENTER;
+                lp.topMargin = 0;
+                backupImageView.setRoundRadius(dp(12));
+            }
+            backupImageView.setLayoutParams(lp);
+        }
+        requestLayout();
+        invalidate();
     }
 
     private static final RectF tmpRectF = new RectF();
@@ -189,7 +236,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
 
             final float gap = dpf2(1.33f);
             final float cx = viewWidth / 2f + dpf2(11);
-            final float cy = dpf2(10);
+            final float cy = labelsVisible ? dpf2(10) : (getHeight() / 2f - dpf2(8));
             final float height = dpf2(16);
             final float width = Math.max(height, counter.getCurrentWidth() + dp(8));
             final float rOuter = dpf2(9.333f);
@@ -518,6 +565,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
 
     public static GlassTabView createAvatar(Context context, Theme.ResourcesProvider resourcesProvider, int currentAccount, @StringRes int stringRes) {
         GlassTabView tab = new GlassTabView(context);
+        tab.resourcesProvider = resourcesProvider;
         tab.textView.setText(LocaleController.getString(stringRes));
         tab.imageView.setVisibility(GONE);
 
@@ -654,6 +702,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         CALLS(R.raw.tab_calls),
         CHATS(R.raw.tab_chats),
         CLIPS(TabAnimationType.STATIC, R.drawable.tabs_clips_24),
+        SAVED(TabAnimationType.STATIC, R.drawable.outline_saved_24),
         SETTINGS(R.raw.tab_settings),
 
         CHECKLIST(R.raw.tab_checklist, R.raw.tab_checklist_reverse),

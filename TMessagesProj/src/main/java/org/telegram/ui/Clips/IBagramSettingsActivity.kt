@@ -15,6 +15,8 @@ import org.telegram.ui.Components.UItem
 import org.telegram.ui.Components.UniversalAdapter
 import org.telegram.ui.Components.UniversalFragment
 import org.telegram.ui.Components.UniversalRecyclerView
+import org.telegram.ui.IBagram.IBagramNavBarPreferences
+import org.telegram.ui.IBagram.IBagramNavBarSettingsActivity
 import org.telegram.ui.IBagram.IBagramUpdaterController
 
 class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.NotificationCenterDelegate {
@@ -80,6 +82,12 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
         items.add(UItem.asButton(ID_BLACKLIST, getString(R.string.ClipsBlacklistTitle), blacklistBadge))
         items.add(UItem.asShadow(null))
 
+        val activeNavCount = IBagramNavBarPreferences.getActiveTabs(currentAccount).size
+        val navBadge = "$activeNavCount / ${IBagramNavBarPreferences.MAX_TABS}"
+        items.add(UItem.asHeader(getString(R.string.IBagramInterfaceSection)))
+        items.add(UItem.asButton(ID_NAV_BAR, getString(R.string.IBagramNavBarTitle), navBadge))
+        items.add(UItem.asShadow(null))
+
         val updater = IBagramUpdaterController.getInstance()
         val pendingUpdate = updater.getUpdate()
         val updateBadge = when {
@@ -126,6 +134,7 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
                 listView.adapter.update(true)
             }
             ID_BLACKLIST -> presentFragment(ClipsBlacklistActivity())
+            ID_NAV_BAR -> presentFragment(IBagramNavBarSettingsActivity())
             ID_AUTO_CHECK_UPDATES -> {
                 updater.isAutoCheckEnabled = !updater.isAutoCheckEnabled
                 listView.adapter.update(true)
@@ -239,5 +248,6 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
         private const val ID_BLACKLIST = 4
         private const val ID_AUTO_CHECK_UPDATES = 5
         private const val ID_CHECK_UPDATES = 6
+        private const val ID_NAV_BAR = 7
     }
 }

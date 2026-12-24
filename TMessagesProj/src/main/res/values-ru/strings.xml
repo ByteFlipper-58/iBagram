@@ -343,4 +343,18 @@
     <string name="IBagramUpdateReadyBadge">Готово к установке</string>
     <string name="IBagramUpdateCheckFailed">Не удалось проверить обновления</string>
     <string name="IBagramUpdateDownloadFailed">Не удалось загрузить обновление</string>
+    <string name="IBagramInterfaceSection">Интерфейс</string>
+    <string name="IBagramNavBarTitle">Панель навигации</string>
+    <string name="IBagramNavBarShowLabels">Подписи вкладок</string>
+    <string name="IBagramNavBarShowLabelsInfo">Показывать названия под иконками. Без подписей панель станет компактнее.</string>
+    <string name="IBagramNavBarActiveHeader">Активные вкладки (%1$d / %2$d)</string>
+    <string name="IBagramNavBarAvailableHeader">Доступные вкладки</string>
+    <string name="IBagramNavBarRequiredTag">Обязательная вкладка</string>
+    <string name="IBagramNavBarSavedTag">Быстрый переход в Избранное</string>
+    <string name="IBagramNavBarReset">Сбросить по умолчанию</string>
+    <string name="IBagramNavBarResetDone">Панель навигации сброшена</string>
+    <string name="IBagramNavBarMaxReached">Максимум %1$d вкладок — сначала уберите одну</string>
+    <string name="IBagramNavBarMinReached">Должно остаться минимум %1$d вкладки</string>
+    <string name="IBagramNavBarChatsRequired">Вкладку «Чаты» нельзя убрать</string>
+    <string name="IBagramNavBarInfo">Перетаскивайте вкладки за значок ≡, чтобы менять порядок. На нижней панели может быть от 2 до 5 вкладок.</string>
 </resources>

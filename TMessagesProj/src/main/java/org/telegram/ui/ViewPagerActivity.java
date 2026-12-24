@@ -159,6 +159,43 @@ public abstract class ViewPagerActivity extends BaseFragment {
         }
     }
 
+    /**
+     * Remaps existing fragment states to a new position layout, destroying any fragments
+     * that are no longer present and rebuilding the active pager page at {@code targetPosition}.
+     */
+    protected void remapFragments(SparseArray<FragmentState> newMap, int targetPosition) {
+        final HashSet<FragmentState> kept = new HashSet<>(newMap.size());
+        for (int i = 0; i < newMap.size(); i++) {
+            final FragmentState st = newMap.valueAt(i);
+            if (st != null) kept.add(st);
+        }
+        for (int i = 0; i < fragmentsArr.size(); i++) {
+            final FragmentState old = fragmentsArr.valueAt(i);
+            if (old != null && !kept.contains(old)) {
+                if (old.isFullyVisible) {
+                    old.fragment.onBecomeFullyHidden();
+                }
+                if (old.isResumed) {
+                    old.fragment.onPause();
+                }
+                if (old.onCreateCalled) {
+                    old.fragment.onFragmentDestroy();
+                }
+                old.fragment.setParentLayout(null);
+            }
+        }
+        fragmentsArr.clear();
+        for (int i = 0; i < newMap.size(); i++) {
+            fragmentsArr.put(newMap.keyAt(i), newMap.valueAt(i));
+        }
+        initialFragmentPosition = targetPosition;
+        if (viewPager != null && fragmentView != null) {
+            viewPager.setPosition(targetPosition);
+            viewPager.rebuild(false);
+            checkFragmentsVisibility();
+        }
+    }
+
     protected boolean canScrollBackward(MotionEvent ev) {
         return true;
     }
