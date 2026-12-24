@@ -3,13 +3,18 @@ package org.telegram.ui.Clips
 import org.telegram.messenger.AccountInstance
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.ChatObject
+import org.telegram.messenger.FeedReports
+import org.telegram.messenger.FeedTelemetry
 import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
+import org.telegram.messenger.Utilities
 import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 import org.telegram.tgnet.tl.TL_feed
 import org.telegram.ui.NewsSettings
 import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.random.Random
 
 class ClipsFeedController(
     private val currentAccount: Int,
@@ -24,11 +29,15 @@ class ClipsFeedController(
     private class TabState {
         val items = ArrayList<ClipItem>()
         val seenKeys = HashSet<String>()
+        val fallbackPool = ArrayList<ClipItem>()
+        val fallbackSeenKeys = HashSet<String>()
         val channelQueue = ArrayList<Long>()
         val queuedChannelIds = HashSet<Long>()
         val channelOffsets = HashMap<Long, Int>()
         val exhaustedChannels = HashSet<Long>()
         val requestedRecSeeds = HashSet<Long>()
+        val subscribedSnapshot = HashSet<Long>()
+        val sessionChannelCounts = HashMap<Long, Int>()
         var feedOffset: TL_feed.FeedPosition? = null
         var loading = false
         var loaded = false
@@ -37,12 +46,17 @@ class ClipsFeedController(
         var waitingForDialogs = false
         var triedGlobalSearch = false
         var triedFeedApi = false
+        var forYouFeedCalls = 0
+        var forYouFeedEmptyStreak = 0
+        var emptyDiscoveryRetries = 0
+        var seedsInitialized = false
         var channelCursor = 0
     }
 
     private val classGuid = ConnectionsManager.generateClassGuid()
     private val tabs = arrayOf(TabState(), TabState())
     private val listeners = ArrayList<Listener>()
+    private var rng = Random(System.nanoTime())
     var addedFolderId: Int = preferences.addedFolderId
         private set
     private var destroyed = false
@@ -143,13 +157,18 @@ class ClipsFeedController(
         if (state.loading && !refresh) return
 
         if (refresh) {
+            rng = Random(System.nanoTime())
             state.items.clear()
             state.seenKeys.clear()
+            state.fallbackPool.clear()
+            state.fallbackSeenKeys.clear()
             state.channelQueue.clear()
             state.queuedChannelIds.clear()
             state.channelOffsets.clear()
             state.exhaustedChannels.clear()
             state.requestedRecSeeds.clear()
+            state.subscribedSnapshot.clear()
+            state.sessionChannelCounts.clear()
             state.feedOffset = null
             state.loaded = false
             state.endReached = false
@@ -157,6 +176,10 @@ class ClipsFeedController(
             state.waitingForDialogs = false
             state.triedGlobalSearch = false
             state.triedFeedApi = false
+            state.forYouFeedCalls = 0
+            state.forYouFeedEmptyStreak = 0
+            state.emptyDiscoveryRetries = 0
+            state.seedsInitialized = false
             state.channelCursor = 0
             notifyUpdated(safe, true)
         }
@@ -173,14 +196,24 @@ class ClipsFeedController(
         }
     }
 
+    /* For You feed loading: multi-batch server ForYouFeed + weighted 2-hop discovery graph */
+
     private fun loadForYou(state: TabState, refresh: Boolean) {
         setLoading(TAB_FOR_YOU, true)
+        state.emptyDiscoveryRetries = 0
+        seedDiscoveryChannels(state)
+
         val mc = MessagesController.getInstance(currentAccount)
-        if (mc.newsFeedAllowed() && !state.triedFeedApi) {
-            state.triedFeedApi = true
+        val canQueryFeedApi = mc.newsFeedAllowed() &&
+            state.forYouFeedCalls < MAX_FOR_YOU_FEED_CALLS &&
+            state.forYouFeedEmptyStreak < 2
+
+        if (canQueryFeedApi) {
+            val isFirstCall = state.forYouFeedCalls == 0
+            state.forYouFeedCalls++
             val req = TL_feed.TL_feed_getForYou().apply {
                 limit = FOR_YOU_FEED_LIMIT
-                this.refresh = refresh
+                this.refresh = refresh && isFirstCall
             }
             val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
                 AndroidUtilities.runOnUIThread {
@@ -189,19 +222,50 @@ class ClipsFeedController(
                     if (response is TL_feed.ForYouFeed) {
                         mc.putUsers(response.users, false)
                         mc.putChats(response.chats, false)
+                        val recId = if ((response.flags and 1) != 0) response.recommendation_id else 0L
                         val batch = ArrayList<ClipItem>()
+                        val discoveredSeeds = LinkedHashSet<Long>()
+                        var rank = 0
                         for (fi in response.items) {
                             when (fi) {
-                                is TL_feed.TL_feedItemMessage -> addClipCandidate(batch, state, fi.message, null, true)
-                                is TL_feed.TL_feedItemMessageGroup -> fi.messages?.forEach {
-                                    addClipCandidate(batch, state, it, null, true)
+                                is TL_feed.TL_feedItemMessage -> {
+                                    rank++
+                                    val candidate = addClipCandidate(batch, state, fi.message, null, true, recId, rank)
+                                    if (candidate != null && !state.subscribedSnapshot.contains(candidate.channelId)) {
+                                        discoveredSeeds.add(candidate.channelId)
+                                    }
+                                }
+                                is TL_feed.TL_feedItemMessageGroup -> {
+                                    rank++
+                                    fi.messages?.forEach { msg ->
+                                        val candidate = addClipCandidate(batch, state, msg, null, true, recId, rank)
+                                        if (candidate != null && !state.subscribedSnapshot.contains(candidate.channelId)) {
+                                            discoveredSeeds.add(candidate.channelId)
+                                        }
+                                    }
                                 }
                             }
                         }
-                        orderAndInterleaveForYou(batch)
-                        added = appendUnique(state, batch)
+                        // Expand 2-hop graph from fresh channels recommended by Telegram's ForYouFeed
+                        var expanded = 0
+                        for (cid in discoveredSeeds) {
+                            enqueueChannel(state, cid, false)
+                            if (expanded < 3) {
+                                enqueueRecommendationsFor(state, -cid, false)
+                                expanded++
+                            }
+                        }
+                        if (batch.isNotEmpty()) {
+                            rankAndDiversifyForYou(state, batch)
+                            added = appendUnique(TAB_FOR_YOU, state, batch)
+                        }
                     }
-                    if (added >= 5) {
+                    if (added == 0) {
+                        state.forYouFeedEmptyStreak++
+                    } else {
+                        state.forYouFeedEmptyStreak = 0
+                    }
+                    if (added >= MIN_FOR_YOU_API_BATCH) {
                         state.loaded = true
                         setLoading(TAB_FOR_YOU, false)
                         notifyUpdated(TAB_FOR_YOU, refresh)
@@ -222,7 +286,7 @@ class ClipsFeedController(
 
     private fun fetchForYouFromDiscovery(state: TabState) {
         seedDiscoveryChannels(state)
-        val batchChannels = nextChannelsBatch(state, FOR_YOU_CHANNELS_BATCH)
+        val batchChannels = nextForYouChannelsBatch(state, FOR_YOU_CHANNELS_BATCH)
         if (batchChannels.isNotEmpty()) {
             fetchVideosFromChannels(TAB_FOR_YOU, state, batchChannels, FOR_YOU_PER_CHANNEL_LIMIT)
             return
@@ -233,47 +297,78 @@ class ClipsFeedController(
             fetchGlobalVideos(state)
             return
         }
-        var appendedAnyQueue = false
-        for (cid in getSubscribedChannelIds()) {
-            if (!isChannelExcluded(cid) && state.queuedChannelIds.add(cid)) {
-                state.channelQueue.add(cid)
-                appendedAnyQueue = true
+        // Enqueue remaining subscribed channels in randomized order as an additional source pool
+        val remainingSubs = getSubscribedChannelIds().filter { !isChannelExcluded(it) && !state.queuedChannelIds.contains(it) }
+        if (remainingSubs.isNotEmpty()) {
+            val shuffled = ArrayList(remainingSubs)
+            shuffled.shuffle(rng)
+            for (cid in shuffled) {
+                enqueueChannel(state, cid, false)
             }
-        }
-        if (appendedAnyQueue) {
-            val fallbackBatch = nextChannelsBatch(state, FOR_YOU_CHANNELS_BATCH)
+            val fallbackBatch = nextForYouChannelsBatch(state, FOR_YOU_CHANNELS_BATCH)
             if (fallbackBatch.isNotEmpty()) {
                 fetchVideosFromChannels(TAB_FOR_YOU, state, fallbackBatch, FOR_YOU_PER_CHANNEL_LIMIT)
                 return
             }
         }
+        // Last-resort graceful fallback: serve oldest-watched clips if all unwatched sources are exhausted
+        val recycled = drainOldestWatchedFallback(state, FALLBACK_RECYCLE_BATCH)
         state.loaded = true
-        state.endReached = true
+        if (recycled == 0) {
+            state.endReached = true
+        }
         setLoading(TAB_FOR_YOU, false)
         notifyUpdated(TAB_FOR_YOU, false)
     }
 
     private fun seedDiscoveryChannels(state: TabState) {
-        val mc = MessagesController.getInstance(currentAccount)
+        if (state.seedsInitialized) return
+        state.seedsInitialized = true
 
-        for (cid in preferences.getBoostedChannels()) {
-            if (!isChannelExcluded(cid)) {
-                enqueueChannel(state, cid, false)
+        val mc = MessagesController.getInstance(currentAccount)
+        val subs = getSubscribedChannelIds()
+        state.subscribedSnapshot.clear()
+        state.subscribedSnapshot.addAll(subs)
+
+        // Pool 1: Top personal affinity & explicitly boosted channels (rotated randomly from top 10)
+        val affinityTop = preferences.getTopAffinityChannels(10)
+        affinityTop.shuffle(rng)
+        var affinitySeeded = 0
+        for (cid in affinityTop) {
+            if (isChannelExcluded(cid)) continue
+            enqueueChannel(state, cid, false)
+            if (affinitySeeded < 4) {
                 enqueueRecommendationsFor(state, -cid, false)
+                affinitySeeded++
             }
         }
 
+        // Pool 2: Global channel recommendations
         enqueueRecommendationsFor(state, 0L, false)
 
-        val subs = getSubscribedChannelIds()
-        for (i in 0 until minOf(4, subs.size)) {
-            enqueueRecommendationsFor(state, -subs[i], false)
-        }
-
-        if (subs.isEmpty() && !mc.isLoadingDialogs(0) && !state.waitingForDialogs) {
+        // Pool 3: Randomized rotation across ALL subscribed channels (not just the top 4!)
+        if (subs.isNotEmpty()) {
+            val rotatedSubs = ArrayList(subs)
+            rotatedSubs.shuffle(rng)
+            val seedCount = minOf(6, rotatedSubs.size)
+            for (i in 0 until seedCount) {
+                enqueueRecommendationsFor(state, -rotatedSubs[i], false)
+            }
+            // Seed a few rotated subscribed channels directly so fresh accounts always have content immediately
+            val directCount = minOf(4, rotatedSubs.size)
+            for (i in 0 until directCount) {
+                enqueueChannel(state, rotatedSubs[i], false)
+            }
+        } else if (!mc.isLoadingDialogs(0) && !state.waitingForDialogs) {
             state.waitingForDialogs = true
             mc.loadDialogs(0, 0, 50, true)
         }
+    }
+
+    private fun expandSimilarChannels(channelId: Long, priority: Boolean) {
+        val absId = abs(channelId)
+        if (absId == 0L || isChannelExcluded(absId)) return
+        enqueueRecommendationsFor(tabs[TAB_FOR_YOU], -absId, priority)
     }
 
     private fun enqueueRecommendationsFor(state: TabState, dialogId: Long, prepend: Boolean) {
@@ -292,12 +387,18 @@ class ClipsFeedController(
 
     private fun enqueueRecChats(state: TabState, rec: MessagesController.ChannelRecommendations?, prepend: Boolean) {
         val chats = rec?.chats ?: return
+        val candidates = ArrayList<Long>()
         for (obj in chats) {
             if (obj is TLRPC.Chat && ChatObject.isChannelAndNotMegaGroup(obj) && !isChannelExcluded(obj.id) &&
                 (preferences.isShowSensitiveEnabled || !ClipItem.isChatSensitive(currentAccount, obj.id, obj))
             ) {
-                enqueueChannel(state, obj.id, prepend)
+                candidates.add(obj.id)
             }
+        }
+        if (candidates.isEmpty()) return
+        candidates.shuffle(rng)
+        for (cid in candidates) {
+            enqueueChannel(state, cid, prepend)
         }
     }
 
@@ -315,7 +416,45 @@ class ClipsFeedController(
         if (prepend) state.channelQueue.add(0, absId) else state.channelQueue.add(absId)
     }
 
-    private fun nextChannelsBatch(state: TabState, maxBatch: Int): ArrayList<Long> {
+    /**
+     * Weighted stochastic channel selection for "For You":
+     * Balances user affinity, fresh unsubscribed discovery channels, recency cooldown, and random exploration.
+     */
+    private fun nextForYouChannelsBatch(state: TabState, maxBatch: Int): ArrayList<Long> {
+        val result = ArrayList<Long>(maxBatch)
+        val mc = MessagesController.getInstance(currentAccount)
+        val eligible = ArrayList<Pair<Long, Float>>()
+
+        for (i in 0 until state.channelQueue.size) {
+            val cid = state.channelQueue[i]
+            if (state.exhaustedChannels.contains(cid) || isChannelExcluded(cid)) continue
+            if (mc.getChat(cid) == null) {
+                state.exhaustedChannels.add(cid)
+                continue
+            }
+            val affinity = preferences.getChannelAffinity(cid)
+            val isDiscovery = !state.subscribedSnapshot.contains(cid)
+            val sessionCount = state.sessionChannelCounts[cid] ?: 0
+            val cooldownPenalty = preferences.getChannelRecencyCooldownPenalty(cid)
+            val score = 30f +
+                (affinity * 0.7f).coerceIn(-30f, 50f) +
+                (if (isDiscovery && affinity >= 0f) 16f else 0f) -
+                (sessionCount * 14f) -
+                cooldownPenalty +
+                rng.nextFloat() * 28f
+            eligible.add(cid to score)
+        }
+        if (eligible.isEmpty()) return result
+
+        eligible.sortByDescending { it.second }
+        for (entry in eligible) {
+            if (result.size >= maxBatch) break
+            if (!result.contains(entry.first)) result.add(entry.first)
+        }
+        return result
+    }
+
+    private fun nextAddedChannelsBatch(state: TabState, maxBatch: Int): ArrayList<Long> {
         val result = ArrayList<Long>()
         val queueSize = state.channelQueue.size
         if (queueSize == 0) return result
@@ -343,7 +482,7 @@ class ClipsFeedController(
             q = ""
             filter = TLRPC.TL_inputMessagesFilterVideo()
             broadcasts_only = true
-            limit = 20
+            limit = 24
             offset_peer = TLRPC.TL_inputPeerEmpty()
         }
         val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
@@ -357,8 +496,10 @@ class ClipsFeedController(
                     for (m in response.messages) {
                         addClipCandidate(batch, state, m, null, true)
                     }
-                    orderAndInterleaveForYou(batch)
-                    added = appendUnique(state, batch)
+                    if (batch.isNotEmpty()) {
+                        rankAndDiversifyForYou(state, batch)
+                        added = appendUnique(TAB_FOR_YOU, state, batch)
+                    }
                 }
                 state.loaded = true
                 if (added == 0) {
@@ -371,6 +512,8 @@ class ClipsFeedController(
         }
         ConnectionsManager.getInstance(currentAccount).bindRequestToGuid(reqId, classGuid)
     }
+
+    /* Added (Subscriptions) chronological feed */
 
     private fun loadAdded(state: TabState, refresh: Boolean) {
         setLoading(TAB_ADDED, true)
@@ -394,7 +537,7 @@ class ClipsFeedController(
                             addClipCandidate(batch, state, m, null, false)
                         }
                         sortAddedBatch(batch)
-                        added = appendUnique(state, batch)
+                        added = appendUnique(TAB_ADDED, state, batch)
                     }
                     if (added >= 4) {
                         state.loaded = true
@@ -433,7 +576,7 @@ class ClipsFeedController(
         for (cid in subs) {
             if (state.queuedChannelIds.add(cid)) state.channelQueue.add(cid)
         }
-        val batchChannels = nextChannelsBatch(state, ADDED_CHANNELS_BATCH)
+        val batchChannels = nextAddedChannelsBatch(state, ADDED_CHANNELS_BATCH)
         if (batchChannels.isEmpty()) {
             state.loaded = true
             state.endReached = true
@@ -492,12 +635,22 @@ class ClipsFeedController(
                 if (completed == total) finishChannelBatch(tab, state, batch)
                 continue
             }
+            val requestOffsetId = if (fromForYou) {
+                state.channelOffsets[cid] ?: if (preferences.shouldPreferSavedCursor(cid)) {
+                    preferences.getSavedChannelCursor(cid)
+                } else {
+                    0
+                }
+            } else {
+                state.channelOffsets[cid] ?: 0
+            }
+
             val req = TLRPC.TL_messages_search().apply {
                 this.peer = peer
                 q = ""
                 filter = TLRPC.TL_inputMessagesFilterVideo()
                 this.limit = limit
-                offset_id = state.channelOffsets[cid] ?: 0
+                offset_id = requestOffsetId
             }
             val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
                 AndroidUtilities.runOnUIThread {
@@ -506,14 +659,25 @@ class ClipsFeedController(
                         mc.putUsers(response.users, false)
                         mc.putChats(response.chats, false)
                         var minId = Int.MAX_VALUE
+                        var freshForChannel = 0
                         for (msg in response.messages) {
                             if (msg != null && msg.id > 0 && msg.id < minId) minId = msg.id
-                            addClipCandidate(batch, state, msg, chat, fromForYou)
+                            if (addClipCandidate(batch, state, msg, chat, fromForYou) != null) {
+                                freshForChannel++
+                            }
                         }
                         if (response.messages.size < limit || minId == Int.MAX_VALUE) {
                             state.exhaustedChannels.add(cid)
+                            if (fromForYou) preferences.clearChannelCursor(cid)
+                        } else if (fromForYou && requestOffsetId == 0 && freshForChannel == 0) {
+                            // Newest uploads were already watched: jump straight past our saved deep cursor
+                            val savedCursor = preferences.getSavedChannelCursor(cid)
+                            val nextOffset = if (savedCursor in 1 until minId) savedCursor else minId
+                            state.channelOffsets[cid] = nextOffset
+                            preferences.updateChannelCursor(cid, nextOffset)
                         } else {
                             state.channelOffsets[cid] = minId
+                            if (fromForYou) preferences.updateChannelCursor(cid, minId)
                         }
                     } else {
                         state.exhaustedChannels.add(cid)
@@ -527,26 +691,28 @@ class ClipsFeedController(
     }
 
     private fun finishChannelBatch(tab: Int, state: TabState, batch: ArrayList<ClipItem>) {
-        if (tab == TAB_FOR_YOU) orderAndInterleaveForYou(batch) else sortAddedBatch(batch)
-        val added = appendUnique(state, batch)
+        if (tab == TAB_FOR_YOU) rankAndDiversifyForYou(state, batch) else sortAddedBatch(batch)
+        val added = appendUnique(tab, state, batch)
         state.loaded = true
         if (added == 0) {
-            val more = nextChannelsBatch(state, if (tab == TAB_FOR_YOU) FOR_YOU_CHANNELS_BATCH else ADDED_CHANNELS_BATCH)
-            if (more.isNotEmpty()) {
-                fetchVideosFromChannels(
-                    tab,
-                    state,
-                    more,
-                    if (tab == TAB_FOR_YOU) FOR_YOU_PER_CHANNEL_LIMIT else ADDED_PER_CHANNEL_LIMIT,
-                )
-                return
+            if (tab == TAB_FOR_YOU) {
+                if (state.emptyDiscoveryRetries < MAX_EMPTY_DISCOVERY_RETRIES) {
+                    state.emptyDiscoveryRetries++
+                    fetchForYouFromDiscovery(state)
+                    return
+                }
+                val recycled = drainOldestWatchedFallback(state, FALLBACK_RECYCLE_BATCH)
+                if (recycled == 0) state.endReached = true
+            } else {
+                val more = nextAddedChannelsBatch(state, ADDED_CHANNELS_BATCH)
+                if (more.isNotEmpty()) {
+                    fetchVideosFromChannels(TAB_ADDED, state, more, ADDED_PER_CHANNEL_LIMIT)
+                    return
+                }
+                state.endReached = true
             }
-            if (tab == TAB_FOR_YOU && !state.triedGlobalSearch) {
-                state.triedGlobalSearch = true
-                fetchGlobalVideos(state)
-                return
-            }
-            state.endReached = true
+        } else {
+            state.emptyDiscoveryRetries = 0
         }
         setLoading(tab, false)
         notifyUpdated(tab, false)
@@ -558,57 +724,174 @@ class ClipsFeedController(
         msg: TLRPC.Message?,
         chat: TLRPC.Chat?,
         fromForYou: Boolean,
-    ) {
-        val item = ClipItem.fromMessage(currentAccount, msg, chat, fromForYou) ?: return
-        if (isClipExcluded(item) || state.seenKeys.contains(item.uniqueKey)) return
+        recommendationId: Long = 0L,
+        recommendationRank: Int = 0,
+    ): ClipItem? {
+        val item = ClipItem.fromMessage(currentAccount, msg, chat, fromForYou) ?: return null
+        if (isClipExcluded(item) || state.seenKeys.contains(item.uniqueKey)) return null
+        item.recommendationId = recommendationId
+        item.recommendationRank = recommendationRank
+        if (fromForYou) {
+            item.isDiscoverySource = !state.subscribedSnapshot.contains(item.channelId)
+            if (preferences.isClipWatched(item.uniqueKey)) {
+                if (state.fallbackSeenKeys.add(item.uniqueKey)) {
+                    state.fallbackPool.add(item)
+                }
+                return null
+            }
+        }
         out.add(item)
+        return item
     }
 
-    private fun appendUnique(state: TabState, batch: ArrayList<ClipItem>): Int {
+    private fun drainOldestWatchedFallback(state: TabState, limit: Int): Int {
+        if (state.fallbackPool.isEmpty()) return 0
+        state.fallbackPool.removeAll { state.seenKeys.contains(it.uniqueKey) || isClipExcluded(it) }
+        if (state.fallbackPool.isEmpty()) return 0
+        state.fallbackPool.sortBy { preferences.getClipWatchedTimestamp(it.uniqueKey) }
+        val sliceSize = minOf(limit, state.fallbackPool.size)
+        val batch = ArrayList<ClipItem>(sliceSize)
+        for (i in 0 until sliceSize) {
+            batch.add(state.fallbackPool.removeAt(0))
+        }
+        rankAndDiversifyForYou(state, batch)
+        return appendUnique(TAB_FOR_YOU, state, batch)
+    }
+
+    private fun appendUnique(tab: Int, state: TabState, batch: ArrayList<ClipItem>): Int {
         var added = 0
         for (item in batch) {
             if (state.seenKeys.add(item.uniqueKey)) {
                 state.items.add(item)
+                if (tab == TAB_FOR_YOU) {
+                    state.sessionChannelCounts[item.channelId] = (state.sessionChannelCounts[item.channelId] ?: 0) + 1
+                    preferences.recordChannelServed(item.channelId)
+                }
                 added++
             }
         }
         return added
     }
 
-    private fun orderAndInterleaveForYou(batch: ArrayList<ClipItem>) {
+    /**
+     * Multi-signal ranking + window diversity + exploration interleaving for "For You":
+     * - Scores format, personal channel affinity, freshness, engagement density, and exploration jitter.
+     * - Enforces a minimum spacing window so the same channel never repeats back-to-back.
+     * - Weaves ~25% discovery (non-subscribed) clips when available to keep the feed fresh.
+     */
+    private fun rankAndDiversifyForYou(state: TabState, batch: ArrayList<ClipItem>) {
         if (batch.size <= 1) return
-        batch.sortWith { a, b ->
-            val cmp = scoreForYou(b).compareTo(scoreForYou(a))
-            if (cmp != 0) cmp else b.date.compareTo(a.date)
-        }
-        val buckets = LinkedHashMap<Long, ArrayList<ClipItem>>()
+
+        val nowSec = System.currentTimeMillis() / 1000L
+        val scored = ArrayList<Pair<ClipItem, Float>>(batch.size)
         for (item in batch) {
-            buckets.getOrPut(item.channelId) { ArrayList() }.add(item)
+            scored.add(item to scoreForYou(state, item, nowSec))
         }
-        batch.clear()
-        var round = 0
-        var remaining = true
-        while (remaining) {
-            remaining = false
-            for (list in buckets.values) {
-                if (round < list.size) {
-                    batch.add(list[round])
-                    remaining = true
+        scored.sortByDescending { it.second }
+
+        val recentChannels = ArrayDeque<Long>(MIN_CHANNEL_SPACING + 1)
+        val tailStart = maxOf(0, state.items.size - MIN_CHANNEL_SPACING)
+        for (i in tailStart until state.items.size) {
+            recentChannels.addLast(state.items[i].channelId)
+        }
+
+        val ordered = ArrayList<ClipItem>(scored.size)
+        val remaining = ArrayList(scored)
+        var slotIndex = state.items.size
+
+        while (remaining.isNotEmpty()) {
+            val preferDiscovery = (slotIndex % 4 == 2)
+            var chosenIdx = -1
+
+            if (preferDiscovery) {
+                for (i in remaining.indices) {
+                    val c = remaining[i].first
+                    if (c.isDiscoverySource && c.channelId !in recentChannels) {
+                        chosenIdx = i
+                        break
+                    }
                 }
             }
-            round++
+            if (chosenIdx < 0) {
+                for (i in remaining.indices) {
+                    if (remaining[i].first.channelId !in recentChannels) {
+                        chosenIdx = i
+                        break
+                    }
+                }
+            }
+            if (chosenIdx < 0) {
+                // Every remaining clip belongs to a recent channel: pick the one seen least recently
+                var bestRecency = Int.MAX_VALUE
+                for (i in remaining.indices) {
+                    val idxInRecent = recentChannels.indexOfLast { it == remaining[i].first.channelId }
+                    if (idxInRecent < bestRecency) {
+                        bestRecency = idxInRecent
+                        chosenIdx = i
+                    }
+                }
+                if (chosenIdx < 0) chosenIdx = 0
+            }
+
+            val picked = remaining.removeAt(chosenIdx).first
+            ordered.add(picked)
+            recentChannels.addLast(picked.channelId)
+            while (recentChannels.size > MIN_CHANNEL_SPACING) {
+                recentChannels.removeFirst()
+            }
+            slotIndex++
         }
+
+        batch.clear()
+        batch.addAll(ordered)
     }
 
-    private fun scoreForYou(item: ClipItem): Int {
-        var score = 0
-        if (item.isVertical) score += 40
-        when {
-            item.durationSec in 0.01..60.0 -> score += 25
-            item.durationSec in 60.01..180.0 -> score += 18
-            item.durationSec in 180.01..300.0 -> score += 8
+    private fun scoreForYou(state: TabState, item: ClipItem, nowSec: Long): Float {
+        var score = 0f
+
+        // 1. Short-form vertical video fit
+        if (item.isVertical) score += 30f
+        score += when {
+            item.durationSec in 5.0..60.0 -> 24f
+            item.durationSec in 60.01..150.0 -> 14f
+            item.durationSec in 150.01..300.0 -> 5f
+            item.durationSec in 0.01..3.0 -> -10f
+            item.durationSec > 600.0 -> -18f
+            else -> 4f
         }
-        if (preferences.isBoosted(item.channelId)) score += 35
+
+        // 2. Personal affinity (watch completion, likes, saves, shares, skips)
+        val affinity = preferences.getChannelAffinity(item.channelId)
+        score += (affinity * 0.65f).coerceIn(-40f, 65f)
+
+        // 3. Freshness decay curve
+        val ageSec = (nowSec - item.date.toLong()).coerceAtLeast(0L)
+        score += when {
+            ageSec < 24L * 3600L -> 18f
+            ageSec < 3L * 24L * 3600L -> 12f
+            ageSec < 14L * 24L * 3600L -> 6f
+            ageSec < 60L * 24L * 3600L -> 0f
+            else -> -7f
+        }
+
+        // 4. Gentle social engagement signal (capped so huge channels don't dominate)
+        val views = item.viewsCount
+        if (views > 0) {
+            val logViews = ln((views + 1).toDouble()).toFloat()
+            val reactionBoost = ((item.reactionCount.toFloat() / views.coerceAtLeast(50)) * 80f).coerceAtMost(6f)
+            score += (logViews * 0.6f + reactionBoost).coerceAtMost(12f)
+        }
+
+        // 5. Exploration bonus for new unsubscribed channels + session saturation / recency cooldown
+        if (item.isDiscoverySource && affinity >= 0f) {
+            score += 10f
+        }
+        val sessionCount = state.sessionChannelCounts[item.channelId] ?: 0
+        score -= sessionCount * 16f
+        score -= preferences.getChannelRecencyCooldownPenalty(item.channelId)
+
+        // 6. Controlled stochastic jitter so every refresh feels genuinely fresh
+        score += rng.nextFloat() * 18f
         return score
     }
 
@@ -616,32 +899,141 @@ class ClipsFeedController(
         batch.sortByDescending { it.date }
     }
 
+    /* Watch-time & engagement signal handlers */
+
+    fun onClipMarkedWatched(item: ClipItem) {
+        preferences.markClipWatched(item.uniqueKey)
+    }
+
+    fun onClipWatchFinished(tab: Int, item: ClipItem, watchMs: Long, completionRatio: Float, loops: Int) {
+        if (destroyed || watchMs < 350L) return
+        val safeTab = safeTab(tab)
+        if (watchMs >= 1200L || completionRatio >= 0.20f) {
+            preferences.markClipWatched(item.uniqueKey)
+        }
+
+        val completed = completionRatio >= 0.72f || loops >= 1 || (item.durationSec >= 25.0 && watchMs >= 18_000L)
+        val fastSkip = safeTab == TAB_FOR_YOU && watchMs < 2100L && completionRatio < 0.22f && loops == 0
+        val partial = watchMs >= 4500L || completionRatio >= 0.35f
+
+        when {
+            completed -> {
+                preferences.recordCompletedWatch(item.channelId, maxOf(1, loops))
+                if (safeTab == TAB_FOR_YOU) {
+                    expandSimilarChannels(item.channelId, priority = true)
+                }
+            }
+            fastSkip -> {
+                preferences.recordFastSkip(item.channelId)
+            }
+            partial -> {
+                preferences.recordPartialWatch(item.channelId)
+            }
+        }
+
+        if (watchMs >= 500L) {
+            reportReadMetricToServer(safeTab, item, watchMs)
+        }
+    }
+
+    fun onClipLiked(item: ClipItem) {
+        preferences.recordPositiveEngagement(item.channelId, 14f)
+        expandSimilarChannels(item.channelId, priority = true)
+        reportFeedEvent(item, "reaction", null)
+    }
+
+    fun onClipSaved(item: ClipItem) {
+        preferences.recordPositiveEngagement(item.channelId, 16f)
+        expandSimilarChannels(item.channelId, priority = true)
+    }
+
+    fun onClipShared(item: ClipItem) {
+        preferences.recordPositiveEngagement(item.channelId, 18f)
+        expandSimilarChannels(item.channelId, priority = true)
+        reportFeedEvent(item, "share", null)
+    }
+
+    fun onClipCommentsOpened(item: ClipItem) {
+        preferences.recordPositiveEngagement(item.channelId, 10f)
+        reportFeedEvent(item, "open_comments", null)
+    }
+
+    fun onChannelSubscribed(item: ClipItem) {
+        preferences.recordPositiveEngagement(item.channelId, 24f)
+        tabs[TAB_FOR_YOU].subscribedSnapshot.add(item.channelId)
+        expandSimilarChannels(item.channelId, priority = true)
+    }
+
+    private fun reportReadMetricToServer(tab: Int, item: ClipItem, watchMs: Long) {
+        val mc = MessagesController.getInstance(currentAccount)
+        if (!mc.newsFeedAllowed()) return
+        val peer = mc.getInputPeer(item.dialogId) ?: return
+        val clampedMs = watchMs.coerceIn(500L, 600_000L).toInt()
+        val metric = TLRPC.TL_inputMessageReadMetric().apply {
+            msg_id = item.messageId
+            view_id = Utilities.random.nextLong()
+            time_in_view_ms = clampedMs
+            active_time_in_view_ms = clampedMs
+            height_to_viewport_ratio_permille = 1000
+            seen_range_ratio_permille = 1000
+            flags = 8 or 16
+            surface = if (tab == TAB_ADDED) "added" else "feed"
+            event_time = FeedReports.now(currentAccount)
+            if (item.recommendationId != 0L) {
+                flags = flags or 1 or 2 or 4
+                recommendation_id = item.recommendationId
+                recommendation_rank = item.recommendationRank
+                recommendation_role = "preview"
+            }
+        }
+        val req = TLRPC.TL_messages_reportReadMetrics().apply {
+            this.peer = peer
+            metrics = arrayListOf(metric)
+        }
+        ConnectionsManager.getInstance(currentAccount).sendRequest(
+            req,
+            { _, _ -> },
+            ConnectionsManager.RequestFlagFailOnServerErrors,
+        )
+    }
+
+    private fun reportFeedEvent(item: ClipItem, action: String, kind: String?) {
+        val mc = MessagesController.getInstance(currentAccount)
+        if (!mc.newsFeedAllowed()) return
+        val chat = mc.getChat(item.channelId) ?: item.chat
+        val accessHash = if (chat != null && !chat.min) chat.access_hash else 0L
+        val attr = if (item.recommendationId != 0L) {
+            FeedTelemetry.Attribution(item.recommendationId, item.recommendationRank, "preview")
+        } else {
+            null
+        }
+        val event = FeedTelemetry.Event(
+            item.dialogId,
+            accessHash,
+            item.messageId,
+            action,
+            kind,
+            if (item.fromForYou) "feed" else "added",
+            attr,
+            FeedReports.now(currentAccount),
+            Utilities.random.nextLong(),
+        )
+        FeedReports.event(currentAccount, event)
+    }
+
     fun markInteresting(item: ClipItem) {
         preferences.markInteresting(item.channelId)
-        val mc = MessagesController.getInstance(currentAccount)
-        val peer = mc.getInputPeer(item.dialogId)
-        if (peer != null && mc.newsFeedAllowed()) {
-            val req = TL_feed.TL_feed_likePost().apply {
-                this.peer = peer
-                msg_id = item.messageId
-            }
-            ConnectionsManager.getInstance(currentAccount).sendRequest(req) { _, _ -> }
-        }
-        enqueueRecommendationsFor(tabs[TAB_FOR_YOU], -item.channelId, true)
+        reportFeedEvent(item, FeedTelemetry.Event.LIKE, null)
+        expandSimilarChannels(item.channelId, priority = true)
     }
 
     fun markNotInterested(item: ClipItem) {
         preferences.markNotInterested(item.channelId)
         val mc = MessagesController.getInstance(currentAccount)
-        val peer = mc.getInputPeer(item.dialogId)
-        if (peer != null && mc.newsFeedAllowed()) {
-            val req = TL_feed.TL_feed_dislikePost().apply {
-                this.peer = peer
-                msg_id = item.messageId
-            }
-            ConnectionsManager.getInstance(currentAccount).sendRequest(req) { _, _ -> }
+        if (mc.newsFeedAllowed()) {
             NewsSettings.setChannelHidden(currentAccount, item.channelId, true) {}
         }
+        reportFeedEvent(item, FeedTelemetry.Event.DISLIKE, null)
         purgeChannelFromTab(TAB_FOR_YOU, item.channelId)
         purgeChannelFromTab(TAB_ADDED, item.channelId)
     }
@@ -649,6 +1041,7 @@ class ClipsFeedController(
     private fun purgeChannelFromTab(tab: Int, channelId: Long) {
         val state = tabs[tab]
         val changed = state.items.removeAll { it.channelId == channelId }
+        state.fallbackPool.removeAll { it.channelId == channelId }
         state.channelQueue.remove(channelId)
         state.queuedChannelIds.remove(channelId)
         if (changed) notifyUpdated(tab, false)
@@ -672,7 +1065,7 @@ class ClipsFeedController(
                 val forYou = tabs[TAB_FOR_YOU]
                 if (forYou.requestedRecSeeds.contains(dialogId)) {
                     val rec = MessagesController.getInstance(currentAccount).getCachedChannelRecommendations(dialogId)
-                    enqueueRecChats(forYou, rec, preferences.isBoosted(-dialogId))
+                    enqueueRecChats(forYou, rec, preferences.getChannelAffinity(-dialogId) > 10f)
                     if (forYou.waitingForRecommendations) {
                         forYou.waitingForRecommendations = false
                         if (forYou.loading) fetchForYouFromDiscovery(forYou)
@@ -688,6 +1081,7 @@ class ClipsFeedController(
                 val forYou = tabs[TAB_FOR_YOU]
                 if (forYou.waitingForDialogs) {
                     forYou.waitingForDialogs = false
+                    forYou.seedsInitialized = false
                     if (forYou.loading) fetchForYouFromDiscovery(forYou)
                 }
             }
@@ -697,6 +1091,7 @@ class ClipsFeedController(
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        preferences.flushPendingWrites()
         listeners.clear()
         ClipsPreferences.removeChangeListener(this)
         val nc = NotificationCenter.getInstance(currentAccount)
@@ -711,9 +1106,14 @@ class ClipsFeedController(
 
         private const val FOR_YOU_FEED_LIMIT = 30
         private const val ADDED_FEED_LIMIT = 30
-        private const val FOR_YOU_CHANNELS_BATCH = 4
+        private const val MIN_FOR_YOU_API_BATCH = 4
+        private const val MAX_FOR_YOU_FEED_CALLS = 4
+        private const val MAX_EMPTY_DISCOVERY_RETRIES = 5
+        private const val FALLBACK_RECYCLE_BATCH = 12
+        private const val FOR_YOU_CHANNELS_BATCH = 5
         private const val ADDED_CHANNELS_BATCH = 5
-        private const val FOR_YOU_PER_CHANNEL_LIMIT = 12
+        private const val FOR_YOU_PER_CHANNEL_LIMIT = 14
         private const val ADDED_PER_CHANNEL_LIMIT = 10
+        private const val MIN_CHANNEL_SPACING = 3
     }
 }

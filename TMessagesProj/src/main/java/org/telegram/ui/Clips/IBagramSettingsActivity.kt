@@ -7,6 +7,7 @@ import org.telegram.messenger.LocaleController
 import org.telegram.messenger.LocaleController.getString
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.R
+import org.telegram.ui.ActionBar.AlertDialog
 import org.telegram.ui.ActionBar.Theme
 import org.telegram.ui.Cells.TextCheckCell
 import org.telegram.ui.Components.BulletinFactory
@@ -80,6 +81,7 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
             )
         )
         items.add(UItem.asButton(ID_BLACKLIST, getString(R.string.ClipsBlacklistTitle), blacklistBadge))
+        items.add(UItem.asButton(ID_RESET_CLIPS_RECS, getString(R.string.ClipsResetRecommendations)))
         items.add(UItem.asShadow(null))
 
         val activeNavCount = IBagramNavBarPreferences.getActiveTabs(currentAccount).size
@@ -134,6 +136,22 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
                 listView.adapter.update(true)
             }
             ID_BLACKLIST -> presentFragment(ClipsBlacklistActivity())
+            ID_RESET_CLIPS_RECS -> {
+                val activity = parentActivity ?: return
+                val dialog = AlertDialog.Builder(activity, resourceProvider)
+                    .setTitle(getString(R.string.ClipsResetRecommendationsTitle))
+                    .setMessage(getString(R.string.ClipsResetRecommendationsConfirm))
+                    .setPositiveButton(getString(R.string.Reset)) { _, _ ->
+                        prefs.resetForYouHistory()
+                        BulletinFactory.of(this)
+                            .createSimpleBulletin(R.raw.news_thumb_up, getString(R.string.ClipsResetRecommendationsDone))
+                            .show()
+                    }
+                    .setNegativeButton(getString(R.string.Cancel), null)
+                    .create()
+                showDialog(dialog)
+                dialog.redPositive()
+            }
             ID_NAV_BAR -> presentFragment(IBagramNavBarSettingsActivity())
             ID_AUTO_CHECK_UPDATES -> {
                 updater.isAutoCheckEnabled = !updater.isAutoCheckEnabled
@@ -249,5 +267,6 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
         private const val ID_AUTO_CHECK_UPDATES = 5
         private const val ID_CHECK_UPDATES = 6
         private const val ID_NAV_BAR = 7
+        private const val ID_RESET_CLIPS_RECS = 8
     }
 }

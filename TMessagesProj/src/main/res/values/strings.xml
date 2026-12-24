@@ -12031,6 +12031,10 @@
     <string name="IBagramUpdateReadyBadge">Ready to install</string>
     <string name="IBagramUpdateCheckFailed">Could not check for updates</string>
     <string name="IBagramUpdateDownloadFailed">Failed to download update</string>
+    <string name="ClipsResetRecommendations">Reset Recommendations</string>
+    <string name="ClipsResetRecommendationsTitle">Reset Recommendations</string>
+    <string name="ClipsResetRecommendationsConfirm">Clear your Clips watch history and recommendation preferences? Your channel blacklist and Saved Messages will not be affected.</string>
+    <string name="ClipsResetRecommendationsDone">Recommendations and watch history reset</string>
     <string name="IBagramInterfaceSection">Interface</string>
     <string name="IBagramNavBarTitle">Navigation Bar</string>
     <string name="IBagramNavBarShowLabels">Show Tab Labels</string>

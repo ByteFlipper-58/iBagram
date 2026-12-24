@@ -7,6 +7,7 @@ import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.UserConfig
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
+import kotlin.math.pow
 
 class ClipsPreferences(private val currentAccount: Int) {
 
@@ -14,16 +15,89 @@ class ClipsPreferences(private val currentAccount: Int) {
         fun onClipsPreferencesChanged(account: Int, feedFilterChanged: Boolean)
     }
 
+    private data class ChannelAffinity(
+        var score: Float,
+        var updatedAtSec: Long,
+        var lastServedSec: Long,
+        var consecutiveSkips: Int,
+    )
+
+    private data class ChannelCursor(
+        var offsetId: Int,
+        var updatedAtSec: Long,
+    )
+
     private val prefs: SharedPreferences = ApplicationLoader.applicationContext
         .getSharedPreferences("clips_prefs_$currentAccount", Context.MODE_PRIVATE)
     private val boostedChannelIds = HashSet<Long>()
     private val hiddenChannelIds = HashSet<Long>()
     private val savedFavorites = HashMap<String, Int>()
+    private val watchedClips = LinkedHashMap<String, Long>(256, 0.75f, true)
+    private val channelAffinities = HashMap<Long, ChannelAffinity>()
+    private val channelCursors = HashMap<Long, ChannelCursor>()
+
+    private var watchedDirty = false
+    private var affinityDirty = false
+    private var cursorsDirty = false
+
+    private val flushRunnable = Runnable { flushPendingWrites() }
 
     init {
         loadIds(KEY_BOOSTED, boostedChannelIds)
         loadIds(KEY_HIDDEN, hiddenChannelIds)
         loadSavedFavorites()
+        loadWatchedHistory()
+        loadChannelAffinities()
+        loadChannelCursors()
+    }
+
+    private fun nowSec(): Long = System.currentTimeMillis() / 1000L
+
+    private fun scheduleFlush() {
+        AndroidUtilities.cancelRunOnUIThread(flushRunnable)
+        AndroidUtilities.runOnUIThread(flushRunnable, FLUSH_DEBOUNCE_MS)
+    }
+
+    @Synchronized
+    fun flushPendingWrites() {
+        AndroidUtilities.cancelRunOnUIThread(flushRunnable)
+        if (!watchedDirty && !affinityDirty && !cursorsDirty) return
+        val editor = prefs.edit()
+        if (watchedDirty) {
+            pruneWatchedLocked(nowSec())
+            val sb = StringBuilder(watchedClips.size * 24)
+            for ((key, ts) in watchedClips) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(key).append('=').append(ts)
+            }
+            editor.putString(KEY_WATCHED_HISTORY, sb.toString())
+            watchedDirty = false
+        }
+        if (affinityDirty) {
+            pruneAffinitiesLocked(nowSec())
+            val sb = StringBuilder(channelAffinities.size * 36)
+            for ((cid, a) in channelAffinities) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(cid).append(',')
+                    .append((a.score * 10f).toInt()).append(',')
+                    .append(a.updatedAtSec).append(',')
+                    .append(a.lastServedSec).append(',')
+                    .append(a.consecutiveSkips)
+            }
+            editor.putString(KEY_CHANNEL_AFFINITY, sb.toString())
+            affinityDirty = false
+        }
+        if (cursorsDirty) {
+            pruneCursorsLocked(nowSec())
+            val sb = StringBuilder(channelCursors.size * 28)
+            for ((cid, c) in channelCursors) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(cid).append(',').append(c.offsetId).append(',').append(c.updatedAtSec)
+            }
+            editor.putString(KEY_CHANNEL_CURSORS, sb.toString())
+            cursorsDirty = false
+        }
+        editor.apply()
     }
 
     private fun loadIds(key: String, out: MutableSet<Long>) {
@@ -56,6 +130,327 @@ class ClipsPreferences(private val currentAccount: Int) {
         prefs.edit().putStringSet(KEY_SAVED_FAVORITES, out).apply()
     }
 
+    private fun loadWatchedHistory() {
+        watchedClips.clear()
+        val raw = prefs.getString(KEY_WATCHED_HISTORY, null).orEmpty()
+        if (raw.isEmpty()) return
+        val cutoff = nowSec() - WATCHED_TTL_SEC
+        for (line in raw.split('\n')) {
+            val sep = line.indexOf('=')
+            if (sep <= 0 || sep >= line.length - 1) continue
+            val key = line.substring(0, sep)
+            val ts = line.substring(sep + 1).toLongOrNull() ?: continue
+            if (ts >= cutoff) {
+                watchedClips[key] = ts
+            }
+        }
+        pruneWatchedLocked(nowSec())
+    }
+
+    private fun pruneWatchedLocked(now: Long) {
+        val cutoff = now - WATCHED_TTL_SEC
+        val it = watchedClips.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (entry.value < cutoff || watchedClips.size > MAX_WATCHED_HISTORY) {
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun loadChannelAffinities() {
+        channelAffinities.clear()
+        val raw = prefs.getString(KEY_CHANNEL_AFFINITY, null).orEmpty()
+        if (raw.isEmpty()) return
+        val cutoff = nowSec() - AFFINITY_TTL_SEC
+        for (line in raw.split('\n')) {
+            val parts = line.split(',')
+            if (parts.size < 5) continue
+            val cid = parts[0].toLongOrNull() ?: continue
+            val scoreTenths = parts[1].toIntOrNull() ?: continue
+            val updatedAt = parts[2].toLongOrNull() ?: continue
+            val lastServed = parts[3].toLongOrNull() ?: 0L
+            val skips = parts[4].toIntOrNull() ?: 0
+            if (updatedAt < cutoff && lastServed < cutoff) continue
+            channelAffinities[cid] = ChannelAffinity(
+                score = (scoreTenths / 10f).coerceIn(MIN_AFFINITY_SCORE, MAX_AFFINITY_SCORE),
+                updatedAtSec = updatedAt,
+                lastServedSec = lastServed,
+                consecutiveSkips = skips.coerceIn(0, 10),
+            )
+        }
+    }
+
+    private fun pruneAffinitiesLocked(now: Long) {
+        val cutoff = now - AFFINITY_TTL_SEC
+        val it = channelAffinities.entries.iterator()
+        while (it.hasNext()) {
+            val a = it.next().value
+            if (a.updatedAtSec < cutoff && a.lastServedSec < cutoff) {
+                it.remove()
+            }
+        }
+        if (channelAffinities.size > MAX_AFFINITY_CHANNELS) {
+            val oldest = channelAffinities.entries
+                .sortedBy { maxOf(it.value.updatedAtSec, it.value.lastServedSec) }
+                .take(channelAffinities.size - MAX_AFFINITY_CHANNELS)
+            for (entry in oldest) {
+                channelAffinities.remove(entry.key)
+            }
+        }
+    }
+
+    private fun loadChannelCursors() {
+        channelCursors.clear()
+        val raw = prefs.getString(KEY_CHANNEL_CURSORS, null).orEmpty()
+        if (raw.isEmpty()) return
+        val cutoff = nowSec() - CURSOR_TTL_SEC
+        for (line in raw.split('\n')) {
+            val parts = line.split(',')
+            if (parts.size < 3) continue
+            val cid = parts[0].toLongOrNull() ?: continue
+            val offsetId = parts[1].toIntOrNull() ?: continue
+            val updatedAt = parts[2].toLongOrNull() ?: continue
+            if (offsetId > 0 && updatedAt >= cutoff) {
+                channelCursors[cid] = ChannelCursor(offsetId, updatedAt)
+            }
+        }
+    }
+
+    private fun pruneCursorsLocked(now: Long) {
+        val cutoff = now - CURSOR_TTL_SEC
+        val it = channelCursors.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.updatedAtSec < cutoff) it.remove()
+        }
+        if (channelCursors.size > MAX_CHANNEL_CURSORS) {
+            val oldest = channelCursors.entries
+                .sortedBy { it.value.updatedAtSec }
+                .take(channelCursors.size - MAX_CHANNEL_CURSORS)
+            for (entry in oldest) {
+                channelCursors.remove(entry.key)
+            }
+        }
+    }
+
+    private fun decayedScoreLocked(a: ChannelAffinity, now: Long): Float {
+        val ageDays = ((now - a.updatedAtSec).coerceAtLeast(0L)) / 86400.0
+        if (ageDays <= 0.01) return a.score
+        val factor = 0.5.pow(ageDays / AFFINITY_HALF_LIFE_DAYS).toFloat()
+        return a.score * factor
+    }
+
+    private fun adjustChannelAffinityLocked(channelId: Long, delta: Float, resetSkips: Boolean, incrementSkips: Boolean) {
+        val absId = abs(channelId)
+        if (absId == 0L) return
+        val now = nowSec()
+        val current = channelAffinities[absId]
+        val base = if (current != null) decayedScoreLocked(current, now) else 0f
+        val nextSkips = when {
+            resetSkips -> 0
+            incrementSkips -> ((current?.consecutiveSkips ?: 0) + 1).coerceAtMost(10)
+            else -> current?.consecutiveSkips ?: 0
+        }
+        val extraPenalty = if (incrementSkips && nextSkips >= 3) -8f else 0f
+        val nextScore = (base + delta + extraPenalty).coerceIn(MIN_AFFINITY_SCORE, MAX_AFFINITY_SCORE)
+        if (current != null) {
+            current.score = nextScore
+            current.updatedAtSec = now
+            current.consecutiveSkips = nextSkips
+        } else {
+            channelAffinities[absId] = ChannelAffinity(
+                score = nextScore,
+                updatedAtSec = now,
+                lastServedSec = now,
+                consecutiveSkips = nextSkips,
+            )
+        }
+        affinityDirty = true
+        scheduleFlush()
+    }
+
+    /* Watch history API */
+
+    @Synchronized
+    fun markClipWatched(clipKey: String) {
+        if (clipKey.isEmpty()) return
+        val now = nowSec()
+        watchedClips[clipKey] = now
+        if (watchedClips.size > MAX_WATCHED_HISTORY + 64) {
+            pruneWatchedLocked(now)
+        }
+        watchedDirty = true
+        scheduleFlush()
+    }
+
+    @Synchronized
+    fun isClipWatched(clipKey: String): Boolean {
+        val ts = watchedClips[clipKey] ?: return false
+        if (nowSec() - ts > WATCHED_TTL_SEC) {
+            watchedClips.remove(clipKey)
+            watchedDirty = true
+            return false
+        }
+        return true
+    }
+
+    @Synchronized
+    fun getClipWatchedTimestamp(clipKey: String): Long = watchedClips[clipKey] ?: 0L
+
+    @Synchronized
+    fun getWatchedHistoryCount(): Int = watchedClips.size
+
+    /* Affinity & signal API */
+
+    @Synchronized
+    fun recordFastSkip(channelId: Long) {
+        adjustChannelAffinityLocked(channelId, delta = -7.5f, resetSkips = false, incrementSkips = true)
+    }
+
+    @Synchronized
+    fun recordPartialWatch(channelId: Long) {
+        adjustChannelAffinityLocked(channelId, delta = 2.5f, resetSkips = true, incrementSkips = false)
+    }
+
+    @Synchronized
+    fun recordCompletedWatch(channelId: Long, loops: Int) {
+        val bonus = 9f + (loops.coerceAtLeast(1) - 1).coerceAtMost(3) * 4f
+        adjustChannelAffinityLocked(channelId, delta = bonus, resetSkips = true, incrementSkips = false)
+    }
+
+    @Synchronized
+    fun recordPositiveEngagement(channelId: Long, weight: Float) {
+        adjustChannelAffinityLocked(channelId, delta = weight, resetSkips = true, incrementSkips = false)
+    }
+
+    @Synchronized
+    fun recordChannelServed(channelId: Long) {
+        val absId = abs(channelId)
+        if (absId == 0L) return
+        val now = nowSec()
+        val existing = channelAffinities[absId]
+        if (existing != null) {
+            existing.lastServedSec = now
+        } else {
+            channelAffinities[absId] = ChannelAffinity(0f, now, now, 0)
+        }
+        affinityDirty = true
+        scheduleFlush()
+    }
+
+    @Synchronized
+    fun getChannelAffinity(channelId: Long): Float {
+        val absId = abs(channelId)
+        if (absId == 0L) return 0f
+        val now = nowSec()
+        val base = channelAffinities[absId]?.let { decayedScoreLocked(it, now) } ?: 0f
+        val boost = if (boostedChannelIds.contains(absId)) 22f else 0f
+        return (base + boost).coerceIn(MIN_AFFINITY_SCORE, MAX_AFFINITY_SCORE)
+    }
+
+    @Synchronized
+    fun getChannelRecencyCooldownPenalty(channelId: Long): Float {
+        val absId = abs(channelId)
+        val a = channelAffinities[absId] ?: return 0f
+        val ageSec = (nowSec() - a.lastServedSec).coerceAtLeast(0L)
+        return when {
+            a.consecutiveSkips >= 3 && ageSec < 12 * 3600L -> 24f
+            ageSec < 1800L -> 10f
+            ageSec < 6 * 3600L -> 4f
+            else -> 0f
+        }
+    }
+
+    @Synchronized
+    fun getTopAffinityChannels(limit: Int): ArrayList<Long> {
+        val now = nowSec()
+        val scored = ArrayList<Pair<Long, Float>>()
+        for ((cid, a) in channelAffinities) {
+            if (hiddenChannelIds.contains(cid)) continue
+            val s = decayedScoreLocked(a, now) + if (boostedChannelIds.contains(cid)) 22f else 0f
+            if (s > 4f) scored.add(cid to s)
+        }
+        for (cid in boostedChannelIds) {
+            if (!hiddenChannelIds.contains(cid) && !channelAffinities.containsKey(cid)) {
+                scored.add(cid to 22f)
+            }
+        }
+        scored.sortByDescending { it.second }
+        val result = ArrayList<Long>(minOf(limit, scored.size))
+        for (i in 0 until minOf(limit, scored.size)) {
+            result.add(scored[i].first)
+        }
+        return result
+    }
+
+    /* Channel scan cursor memory (for For You deep pagination across sessions) */
+
+    @Synchronized
+    fun getSavedChannelCursor(channelId: Long): Int {
+        val absId = abs(channelId)
+        val c = channelCursors[absId] ?: return 0
+        if (nowSec() - c.updatedAtSec > CURSOR_TTL_SEC) {
+            channelCursors.remove(absId)
+            cursorsDirty = true
+            return 0
+        }
+        return c.offsetId
+    }
+
+    @Synchronized
+    fun shouldPreferSavedCursor(channelId: Long): Boolean {
+        val absId = abs(channelId)
+        val c = channelCursors[absId] ?: return false
+        return c.offsetId > 0 && (nowSec() - c.updatedAtSec) < CURSOR_FRESH_CHECK_INTERVAL_SEC
+    }
+
+    @Synchronized
+    fun updateChannelCursor(channelId: Long, nextOffsetId: Int) {
+        val absId = abs(channelId)
+        if (absId == 0L) return
+        if (nextOffsetId <= 0) {
+            if (channelCursors.remove(absId) != null) {
+                cursorsDirty = true
+                scheduleFlush()
+            }
+            return
+        }
+        channelCursors[absId] = ChannelCursor(nextOffsetId, nowSec())
+        cursorsDirty = true
+        scheduleFlush()
+    }
+
+    @Synchronized
+    fun clearChannelCursor(channelId: Long) {
+        if (channelCursors.remove(abs(channelId)) != null) {
+            cursorsDirty = true
+            scheduleFlush()
+        }
+    }
+
+    @Synchronized
+    fun resetForYouHistory() {
+        AndroidUtilities.cancelRunOnUIThread(flushRunnable)
+        watchedClips.clear()
+        channelAffinities.clear()
+        channelCursors.clear()
+        boostedChannelIds.clear()
+        watchedDirty = false
+        affinityDirty = false
+        cursorsDirty = false
+        prefs.edit()
+            .remove(KEY_WATCHED_HISTORY)
+            .remove(KEY_CHANNEL_AFFINITY)
+            .remove(KEY_CHANNEL_CURSORS)
+            .remove(KEY_BOOSTED)
+            .apply()
+        notifyChanged(currentAccount, true)
+    }
+
+    /* Existing preference APIs */
+
     @Synchronized
     fun markInteresting(channelId: Long) {
         val absId = abs(channelId)
@@ -64,6 +459,7 @@ class ClipsPreferences(private val currentAccount: Int) {
         boostedChannelIds.add(absId)
         saveIds(KEY_HIDDEN, hiddenChannelIds)
         saveIds(KEY_BOOSTED, boostedChannelIds)
+        adjustChannelAffinityLocked(absId, delta = 26f, resetSkips = true, incrementSkips = false)
         if (removedHidden) notifyChanged(currentAccount, true)
     }
 
@@ -72,9 +468,14 @@ class ClipsPreferences(private val currentAccount: Int) {
         val absId = abs(channelId)
         if (absId == 0L) return
         boostedChannelIds.remove(absId)
+        channelAffinities.remove(absId)
+        channelCursors.remove(absId)
         val added = hiddenChannelIds.add(absId)
         saveIds(KEY_BOOSTED, boostedChannelIds)
         saveIds(KEY_HIDDEN, hiddenChannelIds)
+        affinityDirty = true
+        cursorsDirty = true
+        scheduleFlush()
         if (added) notifyChanged(currentAccount, true)
     }
 
@@ -178,6 +579,21 @@ class ClipsPreferences(private val currentAccount: Int) {
         private const val KEY_EXCLUDE_ARCHIVED = "exclude_archived"
         private const val KEY_SHOW_SENSITIVE = "show_sensitive"
         private const val KEY_SAVED_FAVORITES = "saved_favorites"
+        private const val KEY_WATCHED_HISTORY = "watched_history_v1"
+        private const val KEY_CHANNEL_AFFINITY = "channel_affinity_v1"
+        private const val KEY_CHANNEL_CURSORS = "channel_cursors_v1"
+
+        private const val FLUSH_DEBOUNCE_MS = 1500L
+        private const val MAX_WATCHED_HISTORY = 2500
+        private const val WATCHED_TTL_SEC = 21L * 24L * 3600L
+        private const val MAX_AFFINITY_CHANNELS = 400
+        private const val AFFINITY_TTL_SEC = 45L * 24L * 3600L
+        private const val AFFINITY_HALF_LIFE_DAYS = 14.0
+        private const val MIN_AFFINITY_SCORE = -60f
+        private const val MAX_AFFINITY_SCORE = 100f
+        private const val MAX_CHANNEL_CURSORS = 300
+        private const val CURSOR_TTL_SEC = 7L * 24L * 3600L
+        private const val CURSOR_FRESH_CHECK_INTERVAL_SEC = 6L * 3600L
 
         private val instances = arrayOfNulls<ClipsPreferences>(UserConfig.MAX_ACCOUNT_COUNT)
         private val listeners = CopyOnWriteArrayList<ChangeListener>()

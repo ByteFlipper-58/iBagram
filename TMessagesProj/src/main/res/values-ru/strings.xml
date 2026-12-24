@@ -343,6 +343,10 @@
     <string name="IBagramUpdateReadyBadge">Готово к установке</string>
     <string name="IBagramUpdateCheckFailed">Не удалось проверить обновления</string>
     <string name="IBagramUpdateDownloadFailed">Не удалось загрузить обновление</string>
+    <string name="ClipsResetRecommendations">Сбросить рекомендации</string>
+    <string name="ClipsResetRecommendationsTitle">Сбросить рекомендации</string>
+    <string name="ClipsResetRecommendationsConfirm">Очистить историю просмотров и предпочтения ленты «Для вас»? Чёрный список каналов и Избранное останутся без изменений.</string>
+    <string name="ClipsResetRecommendationsDone">Рекомендации и история просмотров сброшены</string>
     <string name="IBagramInterfaceSection">Интерфейс</string>
     <string name="IBagramNavBarTitle">Панель навигации</string>
     <string name="IBagramNavBarShowLabels">Подписи вкладок</string>

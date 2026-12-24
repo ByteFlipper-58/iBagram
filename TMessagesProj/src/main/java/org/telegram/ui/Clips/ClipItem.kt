@@ -22,6 +22,9 @@ class ClipItem(
 ) {
     private var localCommentsDelta = 0
     var isSavedToFavorites: Boolean = false
+    var recommendationId: Long = 0L
+    var recommendationRank: Int = 0
+    var isDiscoverySource: Boolean = false
 
     val uniqueKey: String
         get() = "${dialogId}_$messageId"

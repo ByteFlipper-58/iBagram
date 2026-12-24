@@ -11,6 +11,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -117,6 +118,15 @@ class ClipsActivity : BaseFragment(),
     private var pendingFocusIndex = -1
     private var glassTickCounter = 0
 
+    private var watchSessionItem: ClipItem? = null
+    private var watchSessionTab: Int = ClipsFeedController.TAB_FOR_YOU
+    private var watchSessionStartedAtMs: Long = 0L
+    private var watchSessionAccumulatedMs: Long = 0L
+    private var watchSessionMaxProgress: Float = 0f
+    private var watchSessionLastProgress: Float = 0f
+    private var watchSessionLoops: Int = 0
+    private var watchSessionMarkedWatched: Boolean = false
+
     private var bulletinDelegate: Bulletin.Delegate? = null
 
     private val hideGlassToastRunnable = Runnable { hideGlassToast() }
@@ -128,9 +138,26 @@ class ClipsActivity : BaseFragment(),
             if (destroyed || !isResumed || player == null || page == null) return
             val duration = player.duration
             if (duration > 0 && duration != C.TIME_UNSET) {
-                val progress = player.currentPosition / duration.toFloat()
+                val progress = (player.currentPosition / duration.toFloat()).coerceIn(0f, 1f)
                 val buffered = player.bufferedPercentage / 100f
                 page.updateProgress(progress, buffered, duration)
+                if (watchSessionItem != null && player.isPlaying) {
+                    if (watchSessionLastProgress > 0.75f && progress < 0.25f) {
+                        watchSessionLoops++
+                        watchSessionMaxProgress = 1f
+                    }
+                    if (progress > watchSessionMaxProgress) {
+                        watchSessionMaxProgress = progress
+                    }
+                    watchSessionLastProgress = progress
+                    if (!watchSessionMarkedWatched) {
+                        val elapsed = currentWatchElapsedMs()
+                        if (elapsed >= 1500L || progress >= 0.25f) {
+                            watchSessionMarkedWatched = true
+                            watchSessionItem?.let { feedController.onClipMarkedWatched(it) }
+                        }
+                    }
+                }
             }
             glassTickCounter++
             if ((glassTickCounter and 1) == 0 && player.isPlaying) {
@@ -140,6 +167,61 @@ class ClipsActivity : BaseFragment(),
                 AndroidUtilities.runOnUIThread(this, 60)
             }
         }
+    }
+
+    private fun currentWatchElapsedMs(): Long {
+        val running = if (watchSessionStartedAtMs > 0L) {
+            (SystemClock.uptimeMillis() - watchSessionStartedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        return watchSessionAccumulatedMs + running
+    }
+
+    private fun startWatchSession(tab: Int, item: ClipItem) {
+        if (watchSessionItem?.uniqueKey == item.uniqueKey && watchSessionTab == tab) {
+            resumeWatchTimer()
+            return
+        }
+        flushWatchSession()
+        watchSessionItem = item
+        watchSessionTab = tab
+        watchSessionAccumulatedMs = 0L
+        watchSessionStartedAtMs = SystemClock.uptimeMillis()
+        watchSessionMaxProgress = 0f
+        watchSessionLastProgress = 0f
+        watchSessionLoops = 0
+        watchSessionMarkedWatched = false
+    }
+
+    private fun pauseWatchTimer() {
+        if (watchSessionStartedAtMs > 0L) {
+            watchSessionAccumulatedMs += (SystemClock.uptimeMillis() - watchSessionStartedAtMs).coerceAtLeast(0L)
+            watchSessionStartedAtMs = 0L
+        }
+    }
+
+    private fun resumeWatchTimer() {
+        if (watchSessionItem != null && watchSessionStartedAtMs == 0L) {
+            watchSessionStartedAtMs = SystemClock.uptimeMillis()
+        }
+    }
+
+    private fun flushWatchSession() {
+        val item = watchSessionItem ?: return
+        pauseWatchTimer()
+        val elapsedMs = watchSessionAccumulatedMs
+        val ratio = watchSessionMaxProgress
+        val loops = watchSessionLoops
+        val tab = watchSessionTab
+        watchSessionItem = null
+        watchSessionAccumulatedMs = 0L
+        watchSessionStartedAtMs = 0L
+        watchSessionMaxProgress = 0f
+        watchSessionLastProgress = 0f
+        watchSessionLoops = 0
+        watchSessionMarkedWatched = false
+        feedController.onClipWatchFinished(tab, item, elapsedMs, ratio, loops)
     }
 
     private val preferencesChangeListener = ClipsPreferences.ChangeListener { account, _ ->
@@ -623,6 +705,7 @@ class ClipsActivity : BaseFragment(),
 
     private fun switchFeedTab(tab: Int) {
         if (currentTab == tab) return
+        flushWatchSession()
         dismissQuickSelector()
         commentsOverlay?.takeIf { it.isShowing }?.dismiss()
         stopActivePlayback(release = true)
@@ -711,6 +794,7 @@ class ClipsActivity : BaseFragment(),
         player.setLooping(!preferences.isAutoScrollEnabled)
         player.setPlaybackSpeed(if (speedBoostActive) 2.0f else 1.0f)
         ClipsPipController.prepareClipOnPlayer(currentAccount, player, item)
+        startWatchSession(currentTab, item)
         restartProgressTicker()
         glassEngine.invalidate()
 
@@ -755,6 +839,7 @@ class ClipsActivity : BaseFragment(),
             setPlaybackSpeed(1.0f)
             if (isResumed && !isPlaying) play()
         }
+        startWatchSession(currentTab, items[pipIndex])
         pageView.setVideoFirstFrameRendered(true)
         pageView.setPausedState(false)
         val root = rootView
@@ -888,6 +973,12 @@ class ClipsActivity : BaseFragment(),
                 restartProgressTicker()
                 glassEngine.invalidate()
             } else if (playbackState == Player.STATE_ENDED) {
+                watchSessionMaxProgress = 1f
+                watchSessionLoops++
+                if (!watchSessionMarkedWatched) {
+                    watchSessionMarkedWatched = true
+                    watchSessionItem?.let { feedController.onClipMarkedWatched(it) }
+                }
                 val player = videoPlayer ?: return
                 if (preferences.isAutoScrollEnabled && !isScrubbing && commentsOverlay?.isShowing != true) {
                     val next = currentPosition + 1
@@ -960,8 +1051,10 @@ class ClipsActivity : BaseFragment(),
         val wasPlaying = player.isPlaying
         if (wasPlaying) {
             player.pause()
+            pauseWatchTimer()
         } else {
             player.play()
+            resumeWatchTimer()
             restartProgressTicker()
         }
         activePageView?.showPlayPausePulse(wasPlaying)
@@ -1027,6 +1120,9 @@ class ClipsActivity : BaseFragment(),
             this,
             null,
         )
+        if (result != null) {
+            feedController.onClipLiked(item)
+        }
         return result
     }
 
@@ -1034,6 +1130,7 @@ class ClipsActivity : BaseFragment(),
         val overlay = commentsOverlay ?: return
         if (overlay.isShowing) return
         dismissQuickSelector()
+        feedController.onClipCommentsOpened(item)
         pageView.setControlsVisible(false, animated = true)
         setMainTabsVisible(false)
         overlay.showForClip(item)
@@ -1066,6 +1163,7 @@ class ClipsActivity : BaseFragment(),
         pendingUnsaveKeys.remove(key)
         pendingSavedForwardKeys.add(key)
         preferences.markSavedFavorite(key, 0)
+        feedController.onClipSaved(item)
         SendMessagesHelper.getInstance(currentAccount).sendMessage(
             arrayListOf(item.messageObject),
             selfId,
@@ -1123,6 +1221,11 @@ class ClipsActivity : BaseFragment(),
             }
             sendHelper.sendMessage(arrayListOf(item.messageObject), targetId, false, false, true, 0, 0)
         }
+        if (sentToSelfOnly) {
+            feedController.onClipSaved(item)
+        } else {
+            feedController.onClipShared(item)
+        }
 
         ClipsGlass.performHaptic(rootView, true)
         when {
@@ -1143,6 +1246,7 @@ class ClipsActivity : BaseFragment(),
             activity.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 4)
             return
         }
+        feedController.onClipSaved(item)
 
         val doc = item.document
         val fileLoader = FileLoader.getInstance(currentAccount)
@@ -1177,6 +1281,7 @@ class ClipsActivity : BaseFragment(),
 
     override fun onShareClick(item: ClipItem) {
         dismissQuickSelector()
+        feedController.onClipShared(item)
         val activity = parentActivity ?: return
         val alert = ShareAlert(
             activity,
@@ -1307,6 +1412,7 @@ class ClipsActivity : BaseFragment(),
     override fun onToggleJoin(item: ClipItem, joinButton: TextView) {
         val targetChat = messagesController.getChat(item.channelId) ?: item.chat ?: return
         if (ChatObject.isNotInChat(targetChat)) {
+            feedController.onChannelSubscribed(item)
             messagesController.addUserToChat(targetChat.id, userConfig.currentUser, 0, null, this) {
                 updateChannelJoinStateInVisibleCells(targetChat.id, joined = true)
                 feedController.loadTab(ClipsFeedController.TAB_ADDED, true)
@@ -1373,6 +1479,7 @@ class ClipsActivity : BaseFragment(),
             val player = videoPlayer
             if (player != null && activePageView != null) {
                 player.play()
+                resumeWatchTimer()
                 restartProgressTicker()
             } else if (recyclerView != null && feedController.getItems(currentTab).isNotEmpty()) {
                 recyclerView?.post { updateActiveClipFromSnap() }
@@ -1387,6 +1494,7 @@ class ClipsActivity : BaseFragment(),
         if (!tryAbsorbFromPip() && isResumed) {
             videoPlayer?.let {
                 it.play()
+                resumeWatchTimer()
                 restartProgressTicker()
             }
         }
@@ -1396,6 +1504,8 @@ class ClipsActivity : BaseFragment(),
     override fun onPause() {
         super.onPause()
         isResumed = false
+        pauseWatchTimer()
+        preferences.flushPendingWrites()
         dismissQuickSelector()
         if (speedBoostActive) onSpeedBoostChanged(false)
         commentsOverlay?.takeIf { it.isShowing }?.dismiss()
@@ -1407,12 +1517,15 @@ class ClipsActivity : BaseFragment(),
 
     override fun onBecomeFullyHidden() {
         super.onBecomeFullyHidden()
+        pauseWatchTimer()
+        preferences.flushPendingWrites()
         if (!handingOffToPip) {
             videoPlayer?.pause()
         }
     }
 
     override fun onParentScrollToTop() {
+        flushWatchSession()
         layoutManager?.scrollToPositionWithOffset(0, 0)
         feedController.loadTab(currentTab, true)
     }
@@ -1514,6 +1627,7 @@ class ClipsActivity : BaseFragment(),
     }
 
     override fun onFragmentDestroy() {
+        flushWatchSession()
         destroyed = true
         pendingSaveFileName = null
         pendingSaveDoc = null
