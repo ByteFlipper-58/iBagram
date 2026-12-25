@@ -46,6 +46,7 @@ import org.telegram.ui.ActionBar.ActionBar
 import org.telegram.ui.ActionBar.AlertDialog
 import org.telegram.ui.ActionBar.BaseFragment
 import org.telegram.ui.ActionBar.Theme
+import org.telegram.ui.Cells.RadioColorCell
 import org.telegram.ui.ChatActivity
 import org.telegram.ui.Components.Bulletin
 import org.telegram.ui.Components.CubicBezierInterpolator
@@ -75,6 +76,7 @@ class ClipsActivity : BaseFragment(),
     private var clipsGlass: BaseFragmentSimpleGlass? = null
     private lateinit var preferences: ClipsPreferences
     private lateinit var feedController: ClipsFeedController
+    private lateinit var preloader: ClipsPreloader
 
     private var rootView: FrameLayout? = null
     private var recyclerView: RecyclerView? = null
@@ -103,6 +105,8 @@ class ClipsActivity : BaseFragment(),
 
     private var videoPlayer: VideoPlayer? = null
     private var activePageView: ClipPageView? = null
+    private var activePlayingDocId: Long = 0L
+    private var appliedVideoQuality: Int = ClipsPreferences.QUALITY_AUTO
     private var currentTab = 0
     private var currentPosition = RecyclerView.NO_POSITION
     private var statusBarHeight = 0
@@ -227,6 +231,31 @@ class ClipsActivity : BaseFragment(),
     private val preferencesChangeListener = ClipsPreferences.ChangeListener { account, _ ->
         if (destroyed || account != currentAccount) return@ChangeListener
         videoPlayer?.setLooping(!preferences.isAutoScrollEnabled)
+        val newQuality = preferences.videoQuality
+        val qualityChanged = newQuality != appliedVideoQuality
+        if (qualityChanged) {
+            appliedVideoQuality = newQuality
+            val player = videoPlayer
+            val activeItem = activePageView?.boundItem
+            if (player != null && activeItem != null) {
+                activePlayingDocId = ClipsMediaManager.reapplyQualityOnPlayer(currentAccount, player, activeItem).id
+            }
+        }
+        val items = feedController.getItems(currentTab)
+        if (isResumed && currentPosition in items.indices) {
+            preloader.schedulePreload(
+                items = items,
+                currentPosition = currentPosition,
+                activePlayingDocId = activePlayingDocId,
+                protectedDocId = pendingSaveDoc?.id ?: 0L,
+                immediate = true,
+            )
+        } else if (!preloader.shouldPreloadVideos(preferences)) {
+            preloader.cancelAll(
+                exceptDocId = activePlayingDocId,
+                protectedDocId = pendingSaveDoc?.id ?: 0L,
+            )
+        }
     }
 
     override fun getResourceProvider(): Theme.ResourcesProvider = darkResourcesProvider
@@ -238,6 +267,8 @@ class ClipsActivity : BaseFragment(),
     override fun onFragmentCreate(): Boolean {
         if (!super.onFragmentCreate()) return false
         preferences = ClipsPreferences.getInstance(currentAccount)
+        appliedVideoQuality = preferences.videoQuality
+        preloader = ClipsPreloader(currentAccount)
         ClipsPreferences.addChangeListener(preferencesChangeListener)
         currentTab = if (pendingFocusTab >= 0) pendingFocusTab else preferences.selectedTab
         feedController = ClipsFeedController(currentAccount, preferences).also {
@@ -708,6 +739,7 @@ class ClipsActivity : BaseFragment(),
         flushWatchSession()
         dismissQuickSelector()
         commentsOverlay?.takeIf { it.isShowing }?.dismiss()
+        preloader.cancelAll(protectedDocId = pendingSaveDoc?.id ?: 0L)
         stopActivePlayback(release = true)
         currentTab = tab
         preferences.selectedTab = tab
@@ -793,12 +825,13 @@ class ClipsActivity : BaseFragment(),
         player.setTextureView(pageView.textureView)
         player.setLooping(!preferences.isAutoScrollEnabled)
         player.setPlaybackSpeed(if (speedBoostActive) 2.0f else 1.0f)
-        ClipsPipController.prepareClipOnPlayer(currentAccount, player, item)
+        appliedVideoQuality = preferences.videoQuality
+        activePlayingDocId = ClipsMediaManager.prepareClipOnPlayer(currentAccount, player, item).id
         startWatchSession(currentTab, item)
         restartProgressTicker()
         glassEngine.invalidate()
 
-        prefetchNext(items, position)
+        prefetchNext(items, position, immediate = false)
         feedController.maybeLoadMore(currentTab, position)
     }
 
@@ -839,6 +872,8 @@ class ClipsActivity : BaseFragment(),
             setPlaybackSpeed(1.0f)
             if (isResumed && !isPlaying) play()
         }
+        appliedVideoQuality = preferences.videoQuality
+        activePlayingDocId = absorbed.currentDocument?.id ?: items[pipIndex].document.id
         startWatchSession(currentTab, items[pipIndex])
         pageView.setVideoFirstFrameRendered(true)
         pageView.setPausedState(false)
@@ -848,6 +883,7 @@ class ClipsActivity : BaseFragment(),
         }
         restartProgressTicker()
         glassEngine.invalidate()
+        prefetchNext(items, pipIndex, immediate = true)
         return true
     }
 
@@ -919,6 +955,7 @@ class ClipsActivity : BaseFragment(),
             if (release) {
                 player.releasePlayer(true)
                 videoPlayer = null
+                activePlayingDocId = 0L
             } else {
                 player.pause()
             }
@@ -930,16 +967,14 @@ class ClipsActivity : BaseFragment(),
         AndroidUtilities.runOnUIThread(progressTicker, 60)
     }
 
-    private fun prefetchNext(items: ArrayList<ClipItem>, position: Int) {
-        val loader = FileLoader.getInstance(currentAccount)
-        if (position + 1 < items.size) {
-            val next = items[position + 1]
-            loader.loadFile(next.document, next.messageObject, FileLoader.PRIORITY_LOW, 1)
-        }
-        if (position - 2 >= 0) {
-            val old = items[position - 2]
-            loader.cancelLoadFile(old.document)
-        }
+    private fun prefetchNext(items: ArrayList<ClipItem>, position: Int, immediate: Boolean = false) {
+        preloader.schedulePreload(
+            items = items,
+            currentPosition = position,
+            activePlayingDocId = activePlayingDocId,
+            protectedDocId = pendingSaveDoc?.id ?: 0L,
+            immediate = immediate,
+        )
     }
 
     private fun updateSpeedBadge(visible: Boolean) {
@@ -1007,6 +1042,7 @@ class ClipsActivity : BaseFragment(),
 
         override fun onRenderedFirstFrame() {
             activePageView?.setVideoFirstFrameRendered(true)
+            preloader.onActiveFirstFrameRendered()
             glassEngine.invalidate()
         }
     }
@@ -1026,17 +1062,21 @@ class ClipsActivity : BaseFragment(),
         adapter?.notifyDataSetChanged()
         updateEmptyState()
         if (reset) {
+            preloader.cancelAll(protectedDocId = pendingSaveDoc?.id ?: 0L)
             currentPosition = RecyclerView.NO_POSITION
             activePageView = null
             layoutManager?.scrollToPositionWithOffset(0, 0)
         }
         applyPendingFocusIfReady()
-        if (isResumed && feedController.getItems(currentTab).isNotEmpty() && (reset || videoPlayer == null)) {
+        val items = feedController.getItems(currentTab)
+        if (isResumed && items.isNotEmpty() && (reset || videoPlayer == null)) {
             recyclerView?.post {
                 if (!tryAbsorbFromPip()) {
                     updateActiveClipFromSnap()
                 }
             }
+        } else if (isResumed && !reset && currentPosition in items.indices) {
+            prefetchNext(items, currentPosition, immediate = true)
         }
     }
 
@@ -1304,6 +1344,7 @@ class ClipsActivity : BaseFragment(),
             account = currentAccount,
             autoScrollEnabled = preferences.isAutoScrollEnabled,
             clearModeEnabled = clearMode,
+            qualityLabel = ClipsMediaManager.getQualityShortLabel(preferences.videoQuality),
             resourcesProvider = null,
             sheetDelegate = object : ClipMoreSheet.Delegate {
                 override fun onSendToDialogs(dialogIds: ArrayList<Long>, comment: String?) {
@@ -1340,10 +1381,13 @@ class ClipsActivity : BaseFragment(),
                         currentPosition = target
                         recyclerView?.post { bindAndPlayAt(target) }
                     } else {
+                        preloader.cancelAll(protectedDocId = pendingSaveDoc?.id ?: 0L)
                         stopActivePlayback(release = true)
                         updateEmptyState()
                     }
                 }
+
+                override fun onSelectQuality() = showVideoQualityPicker()
 
                 override fun onToggleAutoScroll(): Boolean {
                     val next = !preferences.isAutoScrollEnabled
@@ -1365,6 +1409,49 @@ class ClipsActivity : BaseFragment(),
             },
         )
         showDialog(sheet)
+    }
+
+    private fun showVideoQualityPicker() {
+        val activity = parentActivity ?: return
+        val currentQuality = preferences.videoQuality
+        val list = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val dialogRef = arrayOfNulls<AlertDialog>(1)
+        for (option in ClipsPreferences.QUALITY_OPTIONS) {
+            val cell = RadioColorCell(activity, darkResourcesProvider).apply {
+                setPadding(dp(4), 0, dp(4), 0)
+                setCheckColor(
+                    Theme.getColor(Theme.key_radioBackground, darkResourcesProvider),
+                    Theme.getColor(Theme.key_dialogRadioBackgroundChecked, darkResourcesProvider),
+                )
+                setTextAndValue(ClipsMediaManager.getQualityLabel(option), option == currentQuality)
+                background = Theme.createSelectorDrawable(
+                    Theme.getColor(Theme.key_listSelector, darkResourcesProvider),
+                    Theme.RIPPLE_MASK_ALL,
+                )
+                setOnClickListener {
+                    preferences.videoQuality = option
+                    ClipsGlass.performHaptic(rootView, false)
+                    showGlassToast(
+                        R.drawable.menu_quality_hd_filled,
+                        LocaleController.formatString(
+                            R.string.ClipsQualitySelectedToast,
+                            ClipsMediaManager.getQualityLabel(option),
+                        ),
+                    )
+                    dialogRef[0]?.dismiss()
+                }
+            }
+            list.addView(cell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
+        }
+        val dialog = AlertDialog.Builder(activity, darkResourcesProvider)
+            .setTitle(LocaleController.getString(R.string.ClipsVideoQuality))
+            .setView(list)
+            .setNegativeButton(LocaleController.getString(R.string.Cancel), null)
+            .create()
+        dialogRef[0] = dialog
+        showDialog(dialog)
     }
 
     private fun launchPipWatchInChats() {
@@ -1394,6 +1481,7 @@ class ClipsActivity : BaseFragment(),
         )
         if (started) {
             handingOffToPip = true
+            preloader.cancelAll(exceptDocId = activePlayingDocId, protectedDocId = pendingSaveDoc?.id ?: 0L)
             AndroidUtilities.cancelRunOnUIThread(progressTicker)
             videoPlayer = null
             page.setVideoFirstFrameRendered(false)
@@ -1477,11 +1565,15 @@ class ClipsActivity : BaseFragment(),
         updateAddedTabLabel()
         if (!tryAbsorbFromPip()) {
             val player = videoPlayer
+            val items = feedController.getItems(currentTab)
             if (player != null && activePageView != null) {
                 player.play()
                 resumeWatchTimer()
                 restartProgressTicker()
-            } else if (recyclerView != null && feedController.getItems(currentTab).isNotEmpty()) {
+                if (currentPosition in items.indices) {
+                    prefetchNext(items, currentPosition, immediate = true)
+                }
+            } else if (recyclerView != null && items.isNotEmpty()) {
                 recyclerView?.post { updateActiveClipFromSnap() }
             } else if (!feedController.isLoaded(currentTab) && !feedController.isLoading(currentTab)) {
                 feedController.loadTab(currentTab, false)
@@ -1496,6 +1588,10 @@ class ClipsActivity : BaseFragment(),
                 it.play()
                 resumeWatchTimer()
                 restartProgressTicker()
+                val items = feedController.getItems(currentTab)
+                if (currentPosition in items.indices) {
+                    prefetchNext(items, currentPosition, immediate = true)
+                }
             }
         }
         glassEngine.invalidate()
@@ -1510,6 +1606,10 @@ class ClipsActivity : BaseFragment(),
         if (speedBoostActive) onSpeedBoostChanged(false)
         commentsOverlay?.takeIf { it.isShowing }?.dismiss()
         AndroidUtilities.cancelRunOnUIThread(progressTicker)
+        preloader.cancelAll(
+            exceptDocId = if (handingOffToPip) activePlayingDocId else 0L,
+            protectedDocId = pendingSaveDoc?.id ?: 0L,
+        )
         if (!handingOffToPip) {
             videoPlayer?.pause()
         }
@@ -1519,6 +1619,10 @@ class ClipsActivity : BaseFragment(),
         super.onBecomeFullyHidden()
         pauseWatchTimer()
         preferences.flushPendingWrites()
+        preloader.cancelAll(
+            exceptDocId = if (handingOffToPip) activePlayingDocId else 0L,
+            protectedDocId = pendingSaveDoc?.id ?: 0L,
+        )
         if (!handingOffToPip) {
             videoPlayer?.pause()
         }
@@ -1629,6 +1733,10 @@ class ClipsActivity : BaseFragment(),
     override fun onFragmentDestroy() {
         flushWatchSession()
         destroyed = true
+        preloader.cancelAll(
+            exceptDocId = if (handingOffToPip) activePlayingDocId else 0L,
+            protectedDocId = pendingSaveDoc?.id ?: 0L,
+        )
         pendingSaveFileName = null
         pendingSaveDoc = null
         quickSelectorOverlay?.dismissImmediate()

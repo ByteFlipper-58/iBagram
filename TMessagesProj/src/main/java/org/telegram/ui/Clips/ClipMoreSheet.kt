@@ -56,6 +56,7 @@ class ClipMoreSheet(
     account: Int,
     private var autoScrollEnabled: Boolean,
     private val clearModeEnabled: Boolean,
+    private val qualityLabel: String,
     resourcesProvider: Theme.ResourcesProvider? = null,
     private val sheetDelegate: Delegate,
 ) : BottomSheet(context, true, resourcesProvider) {
@@ -68,6 +69,7 @@ class ClipMoreSheet(
         fun onGoToPost()
         fun onInteresting()
         fun onNotInterested()
+        fun onSelectQuality()
         fun onToggleAutoScroll(): Boolean
         fun onToggleClearMode()
         fun onReport()
@@ -493,6 +495,15 @@ class ClipMoreSheet(
             dismiss()
             sheetDelegate.onNotInterested()
         })
+        list.add(
+            ActionTile(
+                iconRes = R.drawable.menu_quality_hd_filled,
+                label = "${LocaleController.getString(R.string.ClipsSheetQuality)}\n$qualityLabel",
+            ) {
+                dismiss()
+                sheetDelegate.onSelectQuality()
+            },
+        )
         val autoScrollTile = ActionTile(
             iconRes = R.drawable.clips_autoscroll_24,
             label = LocaleController.getString(R.string.ClipsSheetAutoScroll),

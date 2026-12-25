@@ -5,14 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
-import android.net.Uri
 import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.ImageView
 import androidx.media3.common.C
 import androidx.media3.common.Player
-import org.telegram.messenger.FileLoader
-import org.telegram.messenger.FileStreamLoadOperation
 import org.telegram.ui.Components.CubicBezierInterpolator
 import org.telegram.ui.Components.LayoutHelper
 import org.telegram.ui.Components.VideoPlayer
@@ -39,6 +36,9 @@ class ClipsPipController private constructor() : PipContent {
     private val lastFloatingRect = RectF()
     private var hasLastFloatingRect = false
     private var completed = false
+
+    private var pipPreloader: ClipsPreloader? = null
+    private var activePlayingDocId: Long = 0L
 
     val isActive: Boolean
         get() = pipSession?.isAlive == true && videoPlayer != null
@@ -76,6 +76,7 @@ class ClipsPipController private constructor() : PipContent {
         this.activeIndex = index
         this.currentClip = items[index]
         this.videoPlayer = player
+        this.activePlayingDocId = player.currentDocument?.id ?: items[index].document.id
         this.completed = false
         this.hasLastFloatingRect = false
 
@@ -93,6 +94,10 @@ class ClipsPipController private constructor() : PipContent {
         player.setDelegate(pipPlayerDelegate)
         player.setTextureView(textureView)
         if (!player.isPlaying) player.play()
+        pipPreloader?.cancelAll(exceptDocId = activePlayingDocId)
+        pipPreloader = ClipsPreloader(currentAccount).also {
+            it.schedulePreload(items, index, activePlayingDocId, immediate = true)
+        }
         session.invalidate()
         return true
     }
@@ -103,6 +108,8 @@ class ClipsPipController private constructor() : PipContent {
         if (session.getFloatingRect(lastFloatingRect) && !lastFloatingRect.isEmpty) {
             hasLastFloatingRect = true
         }
+        pipPreloader?.cancelAll(exceptDocId = activePlayingDocId)
+        pipPreloader = null
         val player = videoPlayer
         videoPlayer = null
         pipSession = null
@@ -179,7 +186,8 @@ class ClipsPipController private constructor() : PipContent {
                 .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
                 .start()
         }
-        prepareClipOnPlayer(currentAccount, player, nextClip)
+        activePlayingDocId = prepareClipOnPlayer(currentAccount, player, nextClip).id
+        pipPreloader?.schedulePreload(items, activeIndex, activePlayingDocId, immediate = false)
         pipSession?.invalidate()
     }
 
@@ -207,7 +215,9 @@ class ClipsPipController private constructor() : PipContent {
             pipSession?.invalidate()
         }
 
-        override fun onRenderedFirstFrame() {}
+        override fun onRenderedFirstFrame() {
+            pipPreloader?.onActiveFirstFrameRendered()
+        }
     }
 
     override fun getContentWidth(): Int = 9
@@ -249,6 +259,9 @@ class ClipsPipController private constructor() : PipContent {
     }
 
     override fun onDismissed() {
+        pipPreloader?.cancelAll()
+        pipPreloader = null
+        activePlayingDocId = 0L
         videoPlayer?.apply {
             setTextureView(null)
             releasePlayer(true)
@@ -268,27 +281,7 @@ class ClipsPipController private constructor() : PipContent {
         fun getInstance(): ClipsPipController =
             instance ?: synchronized(this) { instance ?: ClipsPipController().also { instance = it } }
 
-        fun prepareClipOnPlayer(currentAccount: Int, player: VideoPlayer, clip: ClipItem) {
-            val doc = clip.document
-            val loader = FileLoader.getInstance(currentAccount)
-            var file = loader.getPathToAttach(doc, false)
-            if (file == null || !file.exists()) {
-                file = loader.getPathToAttach(doc, true)
-            }
-            when {
-                file != null && file.exists() -> player.preparePlayer(Uri.fromFile(file), "other")
-                clip.messageObject.hasVideoQualities() || clip.messageObject.canStreamVideo() -> {
-                    val ref = loader.getFileReference(clip.messageObject)
-                    val qualities = VideoPlayer.getQualities(currentAccount, doc, null, ref, false)
-                    if (!qualities.isNullOrEmpty()) {
-                        player.preparePlayer(qualities, VideoPlayer.getSavedQuality(qualities, clip.messageObject))
-                    } else {
-                        player.preparePlayer(FileStreamLoadOperation.prepareUri(currentAccount, doc, clip.messageObject), "other")
-                    }
-                }
-                else -> player.preparePlayer(FileStreamLoadOperation.prepareUri(currentAccount, doc, clip.messageObject), "other")
-            }
-            player.play()
-        }
+        fun prepareClipOnPlayer(currentAccount: Int, player: VideoPlayer, clip: ClipItem) =
+            ClipsMediaManager.prepareClipOnPlayer(currentAccount, player, clip)
     }
 }

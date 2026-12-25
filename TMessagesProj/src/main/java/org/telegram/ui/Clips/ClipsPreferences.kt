@@ -546,6 +546,33 @@ class ClipsPreferences(private val currentAccount: Int) {
         get() = prefs.getInt(KEY_ADDED_FOLDER_ID, -1)
         set(value) = prefs.edit().putInt(KEY_ADDED_FOLDER_ID, value).apply()
 
+    var videoQuality: Int
+        get() = sanitizeQuality(prefs.getInt(KEY_VIDEO_QUALITY, QUALITY_AUTO))
+        set(value) {
+            val clean = sanitizeQuality(value)
+            if (prefs.getInt(KEY_VIDEO_QUALITY, QUALITY_AUTO) == clean) return
+            prefs.edit().putInt(KEY_VIDEO_QUALITY, clean).apply()
+            notifyChanged(currentAccount, false)
+        }
+
+    var preloadMode: Int
+        get() = sanitizePreloadMode(prefs.getInt(KEY_PRELOAD_MODE, PRELOAD_ALWAYS))
+        set(value) {
+            val clean = sanitizePreloadMode(value)
+            if (prefs.getInt(KEY_PRELOAD_MODE, PRELOAD_ALWAYS) == clean) return
+            prefs.edit().putInt(KEY_PRELOAD_MODE, clean).apply()
+            notifyChanged(currentAccount, false)
+        }
+
+    var preloadCount: Int
+        get() = prefs.getInt(KEY_PRELOAD_COUNT, DEFAULT_PRELOAD_COUNT).coerceIn(MIN_PRELOAD_COUNT, MAX_PRELOAD_COUNT)
+        set(value) {
+            val clean = value.coerceIn(MIN_PRELOAD_COUNT, MAX_PRELOAD_COUNT)
+            if (prefs.getInt(KEY_PRELOAD_COUNT, DEFAULT_PRELOAD_COUNT) == clean) return
+            prefs.edit().putInt(KEY_PRELOAD_COUNT, clean).apply()
+            notifyChanged(currentAccount, false)
+        }
+
     @Synchronized
     fun isSavedFavorite(clipKey: String): Boolean = savedFavorites.containsKey(clipKey)
 
@@ -571,6 +598,57 @@ class ClipsPreferences(private val currentAccount: Int) {
     }
 
     companion object {
+        const val QUALITY_AUTO = 0
+        const val QUALITY_HIGHEST = 1
+        const val QUALITY_LOWEST = 2
+        const val QUALITY_1080P = 1080
+        const val QUALITY_720P = 720
+        const val QUALITY_480P = 480
+        const val QUALITY_360P = 360
+
+        const val PRELOAD_OFF = 0
+        const val PRELOAD_WIFI_ONLY = 1
+        const val PRELOAD_ALWAYS = 2
+
+        const val MIN_PRELOAD_COUNT = 1
+        const val MAX_PRELOAD_COUNT = 5
+        const val DEFAULT_PRELOAD_COUNT = 3
+
+        val QUALITY_OPTIONS = intArrayOf(
+            QUALITY_AUTO,
+            QUALITY_HIGHEST,
+            QUALITY_1080P,
+            QUALITY_720P,
+            QUALITY_480P,
+            QUALITY_360P,
+            QUALITY_LOWEST,
+        )
+
+        val PRELOAD_MODE_OPTIONS = intArrayOf(
+            PRELOAD_ALWAYS,
+            PRELOAD_WIFI_ONLY,
+            PRELOAD_OFF,
+        )
+
+        val PRELOAD_COUNT_OPTIONS = intArrayOf(1, 2, 3, 5)
+
+        private fun sanitizeQuality(value: Int): Int = when (value) {
+            QUALITY_AUTO,
+            QUALITY_HIGHEST,
+            QUALITY_LOWEST,
+            QUALITY_1080P,
+            QUALITY_720P,
+            QUALITY_480P,
+            QUALITY_360P,
+            -> value
+            else -> QUALITY_AUTO
+        }
+
+        private fun sanitizePreloadMode(value: Int): Int = when (value) {
+            PRELOAD_OFF, PRELOAD_WIFI_ONLY, PRELOAD_ALWAYS -> value
+            else -> PRELOAD_ALWAYS
+        }
+
         private const val KEY_BOOSTED = "boosted_channels"
         private const val KEY_HIDDEN = "hidden_channels"
         private const val KEY_SELECTED_TAB = "selected_tab"
@@ -578,6 +656,9 @@ class ClipsPreferences(private val currentAccount: Int) {
         private const val KEY_ADDED_FOLDER_ID = "added_folder_id"
         private const val KEY_EXCLUDE_ARCHIVED = "exclude_archived"
         private const val KEY_SHOW_SENSITIVE = "show_sensitive"
+        private const val KEY_VIDEO_QUALITY = "video_quality"
+        private const val KEY_PRELOAD_MODE = "preload_mode"
+        private const val KEY_PRELOAD_COUNT = "preload_count"
         private const val KEY_SAVED_FAVORITES = "saved_favorites"
         private const val KEY_WATCHED_HISTORY = "watched_history_v1"
         private const val KEY_CHANNEL_AFFINITY = "channel_affinity_v1"

@@ -1,24 +1,33 @@
 package org.telegram.ui.Clips
 
 import android.content.Context
+import android.graphics.Canvas
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.LocaleController.getString
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.R
-import org.telegram.ui.ActionBar.AlertDialog
 import org.telegram.ui.ActionBar.Theme
 import org.telegram.ui.Cells.TextCheckCell
 import org.telegram.ui.Components.BulletinFactory
+import org.telegram.ui.Components.IconBackgroundColors
+import org.telegram.ui.Components.LayoutHelper
 import org.telegram.ui.Components.RecyclerListView
 import org.telegram.ui.Components.UItem
 import org.telegram.ui.Components.UniversalAdapter
 import org.telegram.ui.Components.UniversalFragment
 import org.telegram.ui.Components.UniversalRecyclerView
-import org.telegram.ui.IBagram.IBagramNavBarPreferences
+import org.telegram.ui.IBagram.IBagramHistorySettingsActivity
 import org.telegram.ui.IBagram.IBagramNavBarSettingsActivity
 import org.telegram.ui.IBagram.IBagramUpdaterController
+import org.telegram.ui.SettingsActivity
 
 class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.NotificationCenterDelegate {
 
@@ -51,52 +60,36 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
     override fun getTitle(): CharSequence = getString(R.string.IBagramSettings)
 
     override fun fillItems(items: ArrayList<UItem>, adapter: UniversalAdapter) {
-        val prefs = ClipsPreferences.getInstance(currentAccount)
-        val blacklisted = prefs.getBlacklistCount()
-        val blacklistBadge = if (blacklisted > 0) blacklisted.toString() else getString(R.string.ClipsBlacklistNone)
-
-        items.add(UItem.asHeader(getString(R.string.MainTabsClips)))
         items.add(
-            CheckWithDescriptionRow.of(
-                id = ID_EXCLUDE_ARCHIVED,
-                title = getString(R.string.ClipsExcludeArchived),
-                description = getString(R.string.ClipsExcludeArchivedInfo),
-                checked = prefs.isExcludeArchivedEnabled,
+            SettingsActivity.SettingCell.Factory.of(
+                ID_CLIPS,
+                IconBackgroundColors.PURPLE.top,
+                IconBackgroundColors.PURPLE.bottom,
+                R.drawable.tabs_clips_24,
+                getString(R.string.MainTabsClips),
+                getString(R.string.IBagramClipsEntryInfo),
             )
         )
         items.add(
-            CheckWithDescriptionRow.of(
-                id = ID_SHOW_SENSITIVE,
-                title = getString(R.string.ClipsShowSensitive),
-                description = getString(R.string.ClipsShowSensitiveInfo),
-                checked = prefs.isShowSensitiveEnabled,
+            SettingsActivity.SettingCell.Factory.of(
+                ID_INTERFACE,
+                IconBackgroundColors.BLUE.top,
+                IconBackgroundColors.BLUE.bottom,
+                R.drawable.menu_sidebar_bottom,
+                getString(R.string.IBagramInterfaceSection),
+                getString(R.string.IBagramInterfaceEntryInfo),
             )
         )
         items.add(
-            CheckWithDescriptionRow.of(
-                id = ID_AUTO_SCROLL,
-                title = getString(R.string.ClipsAutoScroll),
-                description = getString(R.string.ClipsAutoScrollInfo),
-                checked = prefs.isAutoScrollEnabled,
+            SettingsActivity.SettingCell.Factory.of(
+                ID_MESSAGE_HISTORY,
+                IconBackgroundColors.ORANGE.top,
+                IconBackgroundColors.ORANGE.bottom,
+                R.drawable.outline_message_time_24,
+                getString(R.string.IBagramHistoryTitle),
+                getString(R.string.IBagramHistoryEntryInfo),
             )
         )
-        items.add(UItem.asButton(ID_BLACKLIST, getString(R.string.ClipsBlacklistTitle), blacklistBadge))
-        items.add(UItem.asButton(ID_RESET_CLIPS_RECS, getString(R.string.ClipsResetRecommendations)))
-        items.add(UItem.asShadow(null))
-
-        val activeNavCount = IBagramNavBarPreferences.getActiveTabs(currentAccount).size
-        val navBadge = "$activeNavCount / ${IBagramNavBarPreferences.MAX_TABS}"
-        items.add(UItem.asHeader(getString(R.string.IBagramInterfaceSection)))
-        items.add(UItem.asButton(ID_NAV_BAR, getString(R.string.IBagramNavBarTitle), navBadge))
-        items.add(UItem.asShadow(null))
-
-        val historyBadge = if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isAnyFeatureEnabled()) {
-            getString(R.string.IBagramHistoryEnabledBadge)
-        } else {
-            getString(R.string.IBagramHistoryDisabledBadge)
-        }
-        items.add(UItem.asHeader(getString(R.string.IBagramHistorySection)))
-        items.add(UItem.asButton(ID_MESSAGE_HISTORY, getString(R.string.IBagramHistoryTitle), historyBadge))
         items.add(UItem.asShadow(null))
 
         val updater = IBagramUpdaterController.getInstance()
@@ -129,40 +122,11 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
     }
 
     override fun onClick(item: UItem, view: View, position: Int, x: Float, y: Float) {
-        val prefs = ClipsPreferences.getInstance(currentAccount)
         val updater = IBagramUpdaterController.getInstance()
         when (item.id) {
-            ID_EXCLUDE_ARCHIVED -> {
-                prefs.isExcludeArchivedEnabled = !prefs.isExcludeArchivedEnabled
-                listView.adapter.update(true)
-            }
-            ID_SHOW_SENSITIVE -> {
-                prefs.isShowSensitiveEnabled = !prefs.isShowSensitiveEnabled
-                listView.adapter.update(true)
-            }
-            ID_AUTO_SCROLL -> {
-                prefs.isAutoScrollEnabled = !prefs.isAutoScrollEnabled
-                listView.adapter.update(true)
-            }
-            ID_BLACKLIST -> presentFragment(ClipsBlacklistActivity())
-            ID_RESET_CLIPS_RECS -> {
-                val activity = parentActivity ?: return
-                val dialog = AlertDialog.Builder(activity, resourceProvider)
-                    .setTitle(getString(R.string.ClipsResetRecommendationsTitle))
-                    .setMessage(getString(R.string.ClipsResetRecommendationsConfirm))
-                    .setPositiveButton(getString(R.string.Reset)) { _, _ ->
-                        prefs.resetForYouHistory()
-                        BulletinFactory.of(this)
-                            .createSimpleBulletin(R.raw.news_thumb_up, getString(R.string.ClipsResetRecommendationsDone))
-                            .show()
-                    }
-                    .setNegativeButton(getString(R.string.Cancel), null)
-                    .create()
-                showDialog(dialog)
-                dialog.redPositive()
-            }
-            ID_NAV_BAR -> presentFragment(IBagramNavBarSettingsActivity())
-            ID_MESSAGE_HISTORY -> presentFragment(org.telegram.ui.IBagram.IBagramHistorySettingsActivity())
+            ID_CLIPS -> presentFragment(ClipsSettingsActivity())
+            ID_INTERFACE -> presentFragment(IBagramNavBarSettingsActivity())
+            ID_MESSAGE_HISTORY -> presentFragment(IBagramHistorySettingsActivity())
             ID_AUTO_CHECK_UPDATES -> {
                 updater.isAutoCheckEnabled = !updater.isAutoCheckEnabled
                 listView.adapter.update(true)
@@ -215,6 +179,131 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
     override fun onResume() {
         super.onResume()
         listView?.adapter?.update(true)
+    }
+
+    class ButtonWithDescriptionCell(
+        context: Context,
+        private val resourcesProvider: Theme.ResourcesProvider?,
+    ) : LinearLayout(context) {
+
+        private val titleView: TextView
+        private val valueView: TextView
+        private val subtitleView: TextView
+        private var needDivider = false
+
+        init {
+            orientation = VERTICAL
+            setPadding(AndroidUtilities.dp(21f), AndroidUtilities.dp(11f), AndroidUtilities.dp(21f), AndroidUtilities.dp(11f))
+
+            val topRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            titleView = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f)
+                setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider))
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            topRow.addView(titleView, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f))
+
+            valueView = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteValueText, resourcesProvider))
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            topRow.addView(valueView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 12f, 0f, 0f, 0f))
+
+            addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT))
+
+            subtitleView = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourcesProvider))
+                isSingleLine = false
+                maxLines = Integer.MAX_VALUE
+                setLineSpacing(AndroidUtilities.dp(1.5f).toFloat(), 1f)
+            }
+            addView(subtitleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 3f, 0f, 0f))
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(
+                MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+        }
+
+        fun bind(title: CharSequence?, description: CharSequence?, value: CharSequence?, divider: Boolean) {
+            needDivider = divider
+            setWillNotDraw(!divider)
+            titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider))
+            titleView.text = title ?: ""
+            valueView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteValueText, resourcesProvider))
+            valueView.text = value ?: ""
+            valueView.visibility = if (value.isNullOrEmpty()) View.GONE else View.VISIBLE
+            subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourcesProvider))
+            subtitleView.text = description ?: ""
+            subtitleView.visibility = if (description.isNullOrEmpty()) View.GONE else View.VISIBLE
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (needDivider) {
+                canvas.drawLine(
+                    AndroidUtilities.dp(21f).toFloat(),
+                    (measuredHeight - 1).toFloat(),
+                    measuredWidth.toFloat(),
+                    (measuredHeight - 1).toFloat(),
+                    Theme.dividerPaint,
+                )
+            }
+        }
+    }
+
+    class ButtonWithDescriptionRow : UItem.UItemFactory<ButtonWithDescriptionCell>() {
+        override fun createView(
+            context: Context,
+            listView: RecyclerListView,
+            currentAccount: Int,
+            classGuid: Int,
+            resourcesProvider: Theme.ResourcesProvider?,
+        ): ButtonWithDescriptionCell = ButtonWithDescriptionCell(context, resourcesProvider)
+
+        override fun bindView(
+            view: View,
+            item: UItem,
+            divider: Boolean,
+            adapter: UniversalAdapter,
+            listView: UniversalRecyclerView,
+        ) {
+            (view as ButtonWithDescriptionCell).bind(
+                title = item.text,
+                description = item.subtext,
+                value = item.textValue,
+                divider = divider,
+            )
+        }
+
+        override fun isClickable(): Boolean = true
+        override fun equals(a: UItem, b: UItem): Boolean = a.id == b.id
+        override fun contentsEquals(a: UItem, b: UItem): Boolean =
+            a.id == b.id && a.text == b.text && a.subtext == b.subtext && a.textValue == b.textValue
+
+        companion object {
+            init {
+                setup(ButtonWithDescriptionRow())
+            }
+
+            fun of(id: Int, title: CharSequence, description: CharSequence, value: CharSequence): UItem =
+                UItem.ofFactory(ButtonWithDescriptionRow::class.java).apply {
+                    this.id = id
+                    this.text = title
+                    this.subtext = description
+                    this.textValue = value
+                }
+        }
     }
 
     class CheckWithDescriptionRow : UItem.UItemFactory<TextCheckCell>() {
@@ -270,14 +359,10 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
     }
 
     companion object {
-        private const val ID_EXCLUDE_ARCHIVED = 1
-        private const val ID_SHOW_SENSITIVE = 2
-        private const val ID_AUTO_SCROLL = 3
-        private const val ID_BLACKLIST = 4
-        private const val ID_AUTO_CHECK_UPDATES = 5
-        private const val ID_CHECK_UPDATES = 6
-        private const val ID_NAV_BAR = 7
-        private const val ID_RESET_CLIPS_RECS = 8
-        private const val ID_MESSAGE_HISTORY = 9
+        private const val ID_CLIPS = 1
+        private const val ID_INTERFACE = 2
+        private const val ID_MESSAGE_HISTORY = 3
+        private const val ID_AUTO_CHECK_UPDATES = 4
+        private const val ID_CHECK_UPDATES = 5
     }
 }
