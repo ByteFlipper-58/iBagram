@@ -479,6 +479,7 @@ public class ChatActivity extends BaseFragment implements
     private RadialProgressView progressBar;
     private ActionBarMenuItem.Item addContactItem;
     private ActionBarMenuItem.Item clearHistoryItem;
+    private ActionBarMenuItem.Item ibagramClearDeletedItem;
     private ActionBarMenuItem.Item viewAsTopics;
     private ActionBarMenuItem.Item closeTopicItem;
     private ActionBarMenuItem.Item openForumItem;
@@ -1302,6 +1303,8 @@ public class ChatActivity extends BaseFragment implements
     public final static int OPTION_SEND_MONEY = 117;
     public final static int OPTION_STOP_LIVE_LOCATION = 118;
     public final static int OPTION_GIFT_ONCHAIN_OFFER_DECLINE = 119;
+    public final static int OPTION_IBAGRAM_EDIT_HISTORY = 120;
+    public final static int OPTION_IBAGRAM_DELETE_LOCAL = 121;
 
     private final static int[] allowedNotificationsDuringChatListAnimations = new int[]{
             NotificationCenter.messagesRead,
@@ -1732,6 +1735,8 @@ public class ChatActivity extends BaseFragment implements
 
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
+    private final static int ibagram_chat_history = 76;
+    private final static int ibagram_clear_deleted = 77;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -2964,6 +2969,8 @@ public class ChatActivity extends BaseFragment implements
             .add(NotificationCenter.didLoadSendAsPeers)
             .add(NotificationCenter.closeChatActivity)
             .add(NotificationCenter.messagesDeleted)
+            .add(NotificationCenter.ibagramMessagesMarkedDeleted)
+            .add(NotificationCenter.ibagramHistoryUpdated)
             .add(NotificationCenter.historyCleared)
             .add(NotificationCenter.messageReceivedByServer)
             .add(NotificationCenter.messageReceivedByAck)
@@ -3943,6 +3950,44 @@ public class ChatActivity extends BaseFragment implements
                         return;
                     }
                     showDialog(AlertsCreator.createTTLAlert(getParentActivity(), currentEncryptedChat, themeDelegate).create());
+                } else if (id == ibagram_chat_history) {
+                    presentFragment(new org.telegram.ui.IBagram.IBagramChatHistoryActivity(dialog_id));
+                } else if (id == ibagram_clear_deleted) {
+                    if (getParentActivity() == null) {
+                        return;
+                    }
+                    org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                    int delCount = history.getDialogDeletedCount(dialog_id);
+                    if (delCount <= 0) {
+                        BulletinFactory.of(ChatActivity.this)
+                                .createSimpleBulletin(R.raw.chats_infotip, LocaleController.getString(R.string.IBagramChatHistoryNoDeleted))
+                                .show();
+                        return;
+                    }
+                    AlertDialog confirm = new AlertDialog.Builder(getParentActivity(), themeDelegate)
+                            .setTitle(LocaleController.getString(R.string.IBagramClearDeletedInChat))
+                            .setMessage(LocaleController.formatString(R.string.IBagramClearDeletedInChatConfirm, delCount))
+                            .setPositiveButton(LocaleController.getString(R.string.Clear), (d, w) -> {
+                                history.getDialogDeletedMessageIds(dialog_id, ids -> {
+                                    if (!ids.isEmpty()) {
+                                        getMessagesController().deleteMessages(ids, null, currentEncryptedChat, dialog_id, (int) getTopicId(), false, chatMode, true);
+                                    }
+                                    history.purgeDeletedMessagesForDialog(dialog_id, () -> {
+                                        if (ibagramClearDeletedItem != null) {
+                                            ibagramClearDeletedItem.setVisibility(View.GONE);
+                                        }
+                                        BulletinFactory.of(ChatActivity.this)
+                                                .createSimpleBulletin(R.raw.ic_delete, LocaleController.getString(R.string.IBagramClearDeletedInChatDone))
+                                                .show();
+                                        return kotlin.Unit.INSTANCE;
+                                    });
+                                    return kotlin.Unit.INSTANCE;
+                                });
+                            })
+                            .setNegativeButton(LocaleController.getString(R.string.Cancel), null)
+                            .create();
+                    showDialog(confirm);
+                    confirm.redPositive();
                 } else if (id == clear_history || id == delete_chat || id == auto_delete_timer) {
                     if (getParentActivity() == null) {
                         return;
@@ -4515,6 +4560,14 @@ public class ChatActivity extends BaseFragment implements
             }
             if (currentUser != null && currentUser.self && getDialogId() != UserObject.VERIFY) {
                 headerItem.lazilyAddSubItem(add_shortcut, R.drawable.msg_home, LocaleController.getString(R.string.AddShortcut));
+            }
+            if (chatMode == MODE_DEFAULT && !ChatObject.isMonoForum(currentChat)
+                    && (org.telegram.ui.IBagram.IBagramHistoryPreferences.isAnyFeatureEnabled()
+                        || org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount).hasAnyHistoryForDialog(dialog_id))) {
+                headerItem.lazilyAddSubItem(ibagram_chat_history, R.drawable.msg_recent, LocaleController.getString(R.string.IBagramChatHistoryTitle));
+                ibagramClearDeletedItem = headerItem.lazilyAddSubItem(ibagram_clear_deleted, R.drawable.msg_clear, LocaleController.getString(R.string.IBagramClearDeletedInChat));
+                boolean hasDeletedInChat = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount).getDialogDeletedCount(dialog_id) > 0;
+                ibagramClearDeletedItem.setVisibility(hasDeletedInChat ? View.VISIBLE : View.GONE);
             }
             if (!isTopic && !ChatObject.isMonoForum(currentChat)) {
                 clearHistoryItem = headerItem.lazilyAddSubItem(clear_history, R.drawable.msg_clear,
@@ -16465,6 +16518,11 @@ public class ChatActivity extends BaseFragment implements
         if (messageObject == null || messageObject.isOut() || !messageObject.isSecretMedia() || messageObject.messageOwner.destroyTime != 0 || messageObject.messageOwner.ttl <= 0) {
             return null;
         }
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, dialog_id)
+                || (DialogObject.isEncryptedDialog(dialog_id) && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, dialog_id))) {
+            org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                .recordViewOnceMessageAsync(dialog_id, messageObject.messageOwner);
+        }
         if (readNow) {
             final boolean delete = messageObject.messageOwner.ttl != 0x7FFFFFFF;
             final int ttl = messageObject.messageOwner.ttl == 0x7FFFFFFF ? 0 : messageObject.messageOwner.ttl;
@@ -16493,6 +16551,13 @@ public class ChatActivity extends BaseFragment implements
     private Runnable sendSecretMediaDelete(MessageObject messageObject) {
         if (messageObject == null || messageObject.isOut() || !messageObject.isSecretMedia() || messageObject.messageOwner.ttl != 0x7FFFFFFF) {
             return null;
+        }
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, dialog_id)
+                || (DialogObject.isEncryptedDialog(dialog_id) && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, dialog_id))) {
+            org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                .recordViewOnceMessageAsync(dialog_id, messageObject.messageOwner);
+            final long taskId = getMessagesController().createDeleteShowOnceTask(dialog_id, messageObject.getId());
+            return () -> getMessagesController().doDeleteShowOnceTask(taskId, dialog_id, messageObject.getId());
         }
         final long taskId = getMessagesController().createDeleteShowOnceTask(dialog_id, messageObject.getId());
         messageObject.forceExpired = true;
@@ -23634,6 +23699,15 @@ public class ChatActivity extends BaseFragment implements
             if (updated && chatAdapter != null) {
                 chatAdapter.notifyDataSetChanged(false);
             }
+        } else if (id == NotificationCenter.ibagramMessagesMarkedDeleted || id == NotificationCenter.ibagramHistoryUpdated) {
+            long did = args.length > 0 && args[0] instanceof Long ? (Long) args[0] : 0L;
+            if (did == 0L || did == dialog_id || did == mergeDialogId) {
+                updateVisibleRows(false);
+                if (ibagramClearDeletedItem != null) {
+                    boolean hasDeletedInChat = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount).getDialogDeletedCount(dialog_id) > 0;
+                    ibagramClearDeletedItem.setVisibility(hasDeletedInChat ? View.VISIBLE : View.GONE);
+                }
+            }
         } else if (id == NotificationCenter.messagesDeleted) {
             boolean scheduled = (Boolean) args[2];
             if (scheduled != (chatMode == MODE_SCHEDULED)) {
@@ -24571,54 +24645,98 @@ public class ChatActivity extends BaseFragment implements
             }
         } else if (id == NotificationCenter.updateMessageMedia) {
             TLRPC.Message message = (TLRPC.Message) args[0];
-            MessageObject existMessageObject = messagesDict[0].get(message.id);
-            if (existMessageObject != null) {
-                existMessageObject.messageOwner.media = message.media;
-                existMessageObject.messageOwner.attachPath = message.attachPath;
-                existMessageObject.generateThumbs(false);
-                if (existMessageObject.getGroupId() != 0 && (existMessageObject.photoThumbs == null || existMessageObject.photoThumbs.isEmpty())) {
-                    MessageObject.GroupedMessages groupedMessages = groupedMessagesMap.get(existMessageObject.getGroupId());
-                    if (groupedMessages != null) {
-                        int idx = groupedMessages.messages.indexOf(existMessageObject);
-                        if (idx >= 0) {
-                            int updateCount = groupedMessages.messages.size();
-                            MessageObject messageObject = null;
-                            if (idx > 0 && idx < groupedMessages.messages.size() - 1) {
-                                MessageObject.GroupedMessages slicedGroup = new MessageObject.GroupedMessages();
-                                slicedGroup.reversed = reversed;
-                                slicedGroup.groupId = Utilities.random.nextLong();
-                                slicedGroup.messages.addAll(groupedMessages.messages.subList(idx + 1, groupedMessages.messages.size()));
-                                for (int b = 0; b < slicedGroup.messages.size(); b++) {
-                                    slicedGroup.messages.get(b).localGroupId = slicedGroup.groupId;
-                                    groupedMessages.messages.remove(idx + 1);
+            if (message != null && (message.dialog_id == 0 || message.dialog_id == dialog_id || message.dialog_id == mergeDialogId)) {
+                MessageObject existMessageObject = messagesDict[0].get(message.id);
+                if (existMessageObject != null) {
+                    boolean wasSecret = existMessageObject.isSecretMedia()
+                            || existMessageObject.messageOwner.ttl != 0
+                            || existMessageObject.messageOwner.destroyTime != 0
+                            || existMessageObject.forceExpired;
+                    existMessageObject.messageOwner.media = message.media;
+                    existMessageObject.messageOwner.attachPath = message.attachPath;
+                    boolean becamePermanent = wasSecret && message.ttl == 0
+                            && (message.media == null || message.media.ttl_seconds == 0)
+                            && !(message.media != null && (message.media.photo instanceof TLRPC.TL_photoEmpty || message.media.document instanceof TLRPC.TL_documentEmpty));
+                    boolean isPreservedViewOnceWithFile = !TextUtils.isEmpty(message.attachPath)
+                            && message.ttl == 0
+                            && (message.media == null || message.media.ttl_seconds == 0)
+                            && org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                    .isViewOncePreserved(dialog_id, message.id);
+                    if (becamePermanent) {
+                        existMessageObject.messageOwner.ttl = 0;
+                        existMessageObject.messageOwner.destroyTime = 0;
+                        existMessageObject.messageOwner.destroyTimeMillis = 0L;
+                        existMessageObject.forceExpired = false;
+                        existMessageObject.setType();
+                    }
+                    existMessageObject.generateThumbs(false);
+                    if (becamePermanent || isPreservedViewOnceWithFile) {
+                        existMessageObject.checkMediaExistance();
+                    }
+                    if (existMessageObject.getGroupId() != 0 && (existMessageObject.photoThumbs == null || existMessageObject.photoThumbs.isEmpty())) {
+                        MessageObject.GroupedMessages groupedMessages = groupedMessagesMap.get(existMessageObject.getGroupId());
+                        if (groupedMessages != null) {
+                            int idx = groupedMessages.messages.indexOf(existMessageObject);
+                            if (idx >= 0) {
+                                int updateCount = groupedMessages.messages.size();
+                                MessageObject messageObject = null;
+                                if (idx > 0 && idx < groupedMessages.messages.size() - 1) {
+                                    MessageObject.GroupedMessages slicedGroup = new MessageObject.GroupedMessages();
+                                    slicedGroup.reversed = reversed;
+                                    slicedGroup.groupId = Utilities.random.nextLong();
+                                    slicedGroup.messages.addAll(groupedMessages.messages.subList(idx + 1, groupedMessages.messages.size()));
+                                    for (int b = 0; b < slicedGroup.messages.size(); b++) {
+                                        slicedGroup.messages.get(b).localGroupId = slicedGroup.groupId;
+                                        groupedMessages.messages.remove(idx + 1);
+                                    }
+                                    groupedMessagesMap.put(slicedGroup.groupId, slicedGroup);
+                                    messageObject = slicedGroup.messages.get(slicedGroup.messages.size() - 1);
+                                    slicedGroup.calculate();
                                 }
-                                groupedMessagesMap.put(slicedGroup.groupId, slicedGroup);
-                                messageObject = slicedGroup.messages.get(slicedGroup.messages.size() - 1);
-                                slicedGroup.calculate();
-                            }
-                            groupedMessages.messages.remove(idx);
-                            if (groupedMessages.messages.isEmpty()) {
-                                groupedMessagesMap.remove(groupedMessages.groupId);
-                            } else {
-                                if (messageObject == null) {
-                                    messageObject = groupedMessages.messages.get(groupedMessages.messages.size() - 1);
-                                }
-                                groupedMessages.calculate();
-                                int index = messages.indexOf(messageObject);
-                                if (chatAdapter != null && !chatAdapter.isFiltered && index >= 0) {
-                                    chatAdapter.notifyItemRangeChanged(index + chatAdapter.messagesStartRow, updateCount);
+                                groupedMessages.messages.remove(idx);
+                                if (groupedMessages.messages.isEmpty()) {
+                                    groupedMessagesMap.remove(groupedMessages.groupId);
+                                } else {
+                                    if (messageObject == null) {
+                                        messageObject = groupedMessages.messages.get(groupedMessages.messages.size() - 1);
+                                    }
+                                    groupedMessages.calculate();
+                                    int index = messages.indexOf(messageObject);
+                                    if (chatAdapter != null && !chatAdapter.isFiltered && index >= 0) {
+                                        chatAdapter.notifyItemRangeChanged(index + chatAdapter.messagesStartRow, updateCount);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (message.media.ttl_seconds != 0 && (message.media.photo instanceof TLRPC.TL_photoEmpty || message.media.document instanceof TLRPC.TL_documentEmpty)) {
-                    existMessageObject.setType();
-                    if (chatAdapter != null) {
-                        chatAdapter.updateRowWithMessageObject(existMessageObject, false, false);
+                    if (becamePermanent || isPreservedViewOnceWithFile) {
+                        if (chatAdapter != null) {
+                            chatAdapter.updateRowWithMessageObject(existMessageObject, false, false);
+                        }
+                        boolean showingInSecretViewer = SecretMediaViewer.hasInstance()
+                                && SecretMediaViewer.getInstance().isShowingImage(existMessageObject);
+                        if (chatListView != null && !showingInSecretViewer) {
+                            for (int i = 0, count = chatListView.getChildCount(); i < count; i++) {
+                                View child = chatListView.getChildAt(i);
+                                if (child instanceof ChatMessageCell) {
+                                    ChatMessageCell cell = (ChatMessageCell) child;
+                                    if (cell.getMessageObject() == existMessageObject) {
+                                        cell.getPhotoImage().setVisible(true, true);
+                                        cell.invalidate();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        updateVisibleRows();
+                    } else if (message.media != null && message.media.ttl_seconds != 0 && (message.media.photo instanceof TLRPC.TL_photoEmpty || message.media.document instanceof TLRPC.TL_documentEmpty)) {
+                        existMessageObject.setType();
+                        if (chatAdapter != null) {
+                            chatAdapter.updateRowWithMessageObject(existMessageObject, false, false);
+                        }
+                    } else {
+                        updateVisibleRows();
                     }
-                } else {
-                    updateVisibleRows();
                 }
             }
         } else if (id == NotificationCenter.voiceTranscriptionUpdate) {
@@ -33507,6 +33625,10 @@ public class ChatActivity extends BaseFragment implements
                         }
                         scrimPopupRedItem = cell;
                         cell.setSelectorColorKey(Theme.key_text_RedRegular, .12f);
+                    } else if (option == OPTION_IBAGRAM_DELETE_LOCAL) {
+                        cell.setColorKeys(Theme.key_text_RedRegular, Theme.key_text_RedRegular);
+                        scrimPopupRedItem = cell;
+                        cell.setSelectorColorKey(Theme.key_text_RedRegular, .12f);
                     }
 
                     if (option == OPTION_DELETE && selectedObject != null) {
@@ -35027,6 +35149,44 @@ public class ChatActivity extends BaseFragment implements
                 }
                 preserveDim = true;
                 createDeleteMessagesAlert(selectedObject, selectedObjectGroup, true);
+                break;
+            }
+            case OPTION_IBAGRAM_EDIT_HISTORY: {
+                if (getParentActivity() != null && selectedObject != null) {
+                    MessageObject targetMsg = selectedObject;
+                    if (selectedObjectGroup != null && !selectedObjectGroup.messages.isEmpty()) {
+                        org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                        if (!history.hasEditHistory(targetMsg.getDialogId(), targetMsg.getId())) {
+                            for (int i = 0; i < selectedObjectGroup.messages.size(); i++) {
+                                MessageObject gm = selectedObjectGroup.messages.get(i);
+                                if (gm != null && history.hasEditHistory(gm.getDialogId(), gm.getId())) {
+                                    targetMsg = gm;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    org.telegram.ui.IBagram.IBagramEditHistorySheet sheet =
+                        new org.telegram.ui.IBagram.IBagramEditHistorySheet(getParentActivity(), currentAccount, targetMsg, themeDelegate);
+                    showDialog(sheet);
+                }
+                break;
+            }
+            case OPTION_IBAGRAM_DELETE_LOCAL: {
+                if (selectedObject != null) {
+                    ArrayList<Integer> ids = new ArrayList<>();
+                    if (selectedObjectGroup != null && !selectedObjectGroup.messages.isEmpty()) {
+                        for (int i = 0; i < selectedObjectGroup.messages.size(); i++) {
+                            MessageObject gm = selectedObjectGroup.messages.get(i);
+                            if (gm != null) {
+                                ids.add(gm.getId());
+                            }
+                        }
+                    } else {
+                        ids.add(selectedObject.getId());
+                    }
+                    getMessagesController().deleteMessages(ids, null, currentEncryptedChat, selectedObject.getDialogId(), (int) getTopicId(), false, chatMode, true);
+                }
                 break;
             }
             case OPTION_FORWARD: {
@@ -41186,6 +41346,35 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public void didPressTime(ChatMessageCell cell) {
+            if (cell != null && getParentActivity() != null && (actionBar == null || !actionBar.isActionModeShowed())) {
+                MessageObject msg = cell.getMessageObject();
+                MessageObject.GroupedMessages group = cell.getCurrentMessagesGroup();
+                if (msg != null && msg.getId() > 0 && org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowEditCountBadgeEnabled()) {
+                    org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                    MessageObject target = null;
+                    if (history.hasEditHistory(msg.getDialogId(), msg.getId())
+                            || history.isMessageDeleted(msg.getDialogId(), msg.getId())
+                            || history.isViewOncePreserved(msg.getDialogId(), msg.getId())) {
+                        target = msg;
+                    } else if (group != null && !group.messages.isEmpty()) {
+                        for (int i = 0; i < group.messages.size(); i++) {
+                            MessageObject gm = group.messages.get(i);
+                            if (gm != null && (history.hasEditHistory(gm.getDialogId(), gm.getId())
+                                    || history.isMessageDeleted(gm.getDialogId(), gm.getId())
+                                    || history.isViewOncePreserved(gm.getDialogId(), gm.getId()))) {
+                                target = gm;
+                                break;
+                            }
+                        }
+                    }
+                    if (target != null) {
+                        org.telegram.ui.IBagram.IBagramEditHistorySheet sheet =
+                            new org.telegram.ui.IBagram.IBagramEditHistorySheet(getParentActivity(), currentAccount, target, themeDelegate);
+                        showDialog(sheet);
+                        return;
+                    }
+                }
+            }
             createUndoView();
             if (undoView == null) {
                 return;
@@ -43286,6 +43475,11 @@ public class ChatActivity extends BaseFragment implements
                 emojiAnimationsOverlay.onTapItem(cell, ChatActivity.this, true);
                 chatListView.cancelClickRunnables(false);
             } else if (message.needDrawBluredPreview()) {
+                if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, dialog_id)
+                        || (DialogObject.isEncryptedDialog(dialog_id) && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, dialog_id))) {
+                    org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                            .recordViewOnceMessageAsync(dialog_id, message.messageOwner);
+                }
                 Runnable openAction = sendSecretMessageRead(message, false);
                 Runnable closeAction = sendSecretMediaDelete(message);
                 cell.invalidate();
@@ -47881,6 +48075,50 @@ public class ChatActivity extends BaseFragment implements
             items.add(getString(R.string.WelcomeMessageRevert));
             options.add(OPTION_WELCOME_REVERT);
             icons.add(R.drawable.outline_revert_24);
+        }
+
+        if (chatMode == MODE_DEFAULT && selectedObject != null) {
+            org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+            boolean hasEdits = history.hasEditHistory(selectedObject.getDialogId(), selectedObject.getId());
+            boolean isDeleted = history.isMessageDeleted(selectedObject.getDialogId(), selectedObject.getId());
+            boolean isViewOnce = history.isViewOncePreserved(selectedObject.getDialogId(), selectedObject.getId());
+            if ((!hasEdits || !isDeleted || !isViewOnce) && selectedObjectGroup != null && !selectedObjectGroup.messages.isEmpty()) {
+                for (int i = 0; i < selectedObjectGroup.messages.size(); i++) {
+                    MessageObject gm = selectedObjectGroup.messages.get(i);
+                    if (gm != null) {
+                        if (!hasEdits && history.hasEditHistory(gm.getDialogId(), gm.getId())) {
+                            hasEdits = true;
+                        }
+                        if (!isDeleted && history.isMessageDeleted(gm.getDialogId(), gm.getId())) {
+                            isDeleted = true;
+                        }
+                        if (!isViewOnce && history.isViewOncePreserved(gm.getDialogId(), gm.getId())) {
+                            isViewOnce = true;
+                        }
+                    }
+                }
+            }
+            if (hasEdits || isViewOnce || isDeleted) {
+                int insertIdx = options.indexOf(OPTION_DELETE);
+                if (insertIdx < 0) {
+                    insertIdx = items.size();
+                }
+                items.add(insertIdx, LocaleController.getString(hasEdits ? R.string.IBagramEditHistory : R.string.IBagramHistoryOpenDetails));
+                options.add(insertIdx, OPTION_IBAGRAM_EDIT_HISTORY);
+                icons.add(insertIdx, hasEdits ? R.drawable.msg_log : (isViewOnce ? R.drawable.msg_mini_fireon : R.drawable.msg_log));
+            }
+            if (isDeleted) {
+                int delIdx = options.indexOf(OPTION_DELETE);
+                if (delIdx >= 0) {
+                    items.set(delIdx, LocaleController.getString(R.string.IBagramDeleteLocally));
+                    options.set(delIdx, OPTION_IBAGRAM_DELETE_LOCAL);
+                    icons.set(delIdx, R.drawable.msg_delete);
+                } else {
+                    items.add(LocaleController.getString(R.string.IBagramDeleteLocally));
+                    options.add(OPTION_IBAGRAM_DELETE_LOCAL);
+                    icons.add(R.drawable.msg_delete);
+                }
+            }
         }
     }
 

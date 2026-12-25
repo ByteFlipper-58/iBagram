@@ -406,6 +406,7 @@ public class ApplicationLoader extends Application {
         } else {
             applicationContext.stopService(new Intent(applicationContext, NotificationsService.class));
         }
+        org.telegram.ui.IBagram.IBagramBackgroundSyncService.syncServiceState(applicationContext);
     }
 
     @Override

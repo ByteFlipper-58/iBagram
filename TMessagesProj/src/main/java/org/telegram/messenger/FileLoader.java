@@ -1015,6 +1015,11 @@ public class FileLoader extends BaseController {
                     if (document != null && messageObject.putInDownloadsStore) {
                         getDownloadController().onDownloadComplete(messageObject);
                     }
+                    if (finalFile != null && messageObject.isSecretMedia()
+                            && (cacheType == ImageLoader.CACHE_TYPE_ENCRYPTED || finalFile.getName().endsWith(".enc") || document != null)) {
+                        org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                .cacheSecretMediaFileAsync(messageObject.getDialogId(), messageObject.messageOwner, finalFile);
+                    }
                 }
 
                 if (!operation.isPreloadVideoOperation()) {

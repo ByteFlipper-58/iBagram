@@ -379,7 +379,8 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
 
     private Object lastInsets;
 
-    private MessageObject currentMessageObject;
+    private volatile MessageObject currentMessageObject;
+    private File lastOpenedVideoFile;
     private ImageReceiver.BitmapHolder currentThumb;
 
     private int[] coords = new int[2];
@@ -514,7 +515,15 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
             }
         } else if (id == NotificationCenter.updateMessageMedia) {
             TLRPC.Message message = (TLRPC.Message) args[0];
-            if (currentMessageObject.getId() == message.id) {
+            if (currentMessageObject != null && currentMessageObject.getId() == message.id) {
+                boolean isPreservedCopy = message.ttl == 0
+                        && message.media != null
+                        && message.media.ttl_seconds == 0
+                        && !(message.media.photo instanceof TLRPC.TL_photoEmpty)
+                        && !(message.media.document instanceof TLRPC.TL_documentEmpty);
+                if (isPreservedCopy) {
+                    return;
+                }
                 if (isVideo && !videoWatchedOneTime) {
                     closeVideoAfterWatch = true;
                 } else {
@@ -529,6 +538,15 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
     private void preparePlayer(File file) {
         if (parentActivity == null) {
             return;
+        }
+        lastOpenedVideoFile = file;
+        if (currentMessageObject != null && currentMessageObject.messageOwner != null && file != null) {
+            if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, currentDialogId)
+                    || (org.telegram.messenger.DialogObject.isEncryptedDialog(currentDialogId)
+                    && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, currentDialogId))) {
+                org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                        .recordViewOnceMessageAsync(currentDialogId, currentMessageObject.messageOwner, file, null);
+            }
         }
         releasePlayer();
         if (videoTextureView == null) {
@@ -1481,6 +1499,8 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
         NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.didCreatedNewDeleteTask);
         currentDialogId = MessageObject.getPeerId(messageObject.messageOwner.peer_id);
         currentMessageObject = messageObject;
+        lastOpenedVideoFile = null;
+        centerImage.setDelegate(null);
         TLRPC.Document document = messageObject.getDocument();
         if (currentThumb != null) {
             currentThumb.release();
@@ -1527,6 +1547,18 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
             }
         } else {
             actionBar.setTitle(LocaleController.getString(R.string.DisappearingPhoto));
+            final MessageObject captureObj = messageObject;
+            final long captureDialogId = currentDialogId;
+            centerImage.setDelegate((imageReceiver, set, thumb, memCache) -> {
+                if (set && !thumb && captureObj != null && captureObj.messageOwner != null) {
+                    if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, captureDialogId)
+                            || (org.telegram.messenger.DialogObject.isEncryptedDialog(captureDialogId)
+                            && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, captureDialogId))) {
+                        org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                .recordViewOnceMessageAsync(captureDialogId, captureObj.messageOwner, null, imageReceiver.getBitmap());
+                    }
+                }
+            });
             TLRPC.PhotoSize sizeFull = FileLoader.getClosestPhotoSizeWithSize(messageObject.photoThumbs, AndroidUtilities.getPhotoSize());
             centerImage.setImage(ImageLocation.getForObject(sizeFull, messageObject.photoThumbsObject), null, currentThumb != null ? new BitmapDrawable(currentThumb.bitmap) : null, -1, null, messageObject, 2);
 
@@ -2153,6 +2185,15 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
             containerView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
             animatorSet.start();
         }
+        if (currentMessageObject != null && currentMessageObject.messageOwner != null) {
+            if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, currentDialogId)
+                    || (org.telegram.messenger.DialogObject.isEncryptedDialog(currentDialogId)
+                    && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, currentDialogId))) {
+                Bitmap bmpFallback = !isVideo ? centerImage.getBitmap() : null;
+                org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                        .recordViewOnceMessageAsync(currentDialogId, currentMessageObject.messageOwner, lastOpenedVideoFile, bmpFallback);
+            }
+        }
         if (onClose != null) {
             onClose.run();
             onClose = null;
@@ -2163,7 +2204,17 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
     private void onPhotoClosed(PhotoViewer.PlaceProviderObject object) {
         isVisible = false;
         currentProvider = null;
+        lastOpenedVideoFile = null;
+        centerImage.setDelegate(null);
         disableShowCheck = false;
+        if (object != null) {
+            if (object.imageReceiver != null) {
+                object.imageReceiver.setVisible(true, true);
+            }
+            if (object.parentView != null) {
+                object.parentView.invalidate();
+            }
+        }
         releasePlayer();
         ArrayList<File> filesToDelete = new ArrayList<>();
         AndroidUtilities.runOnUIThread(() -> {
@@ -2181,6 +2232,14 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
                 FileLog.e(e);
             }
             isPhotoVisible = false;
+            if (object != null) {
+                if (object.imageReceiver != null) {
+                    object.imageReceiver.setVisible(true, true);
+                }
+                if (object.parentView != null) {
+                    object.parentView.invalidate();
+                }
+            }
         }, 50);
     }
 

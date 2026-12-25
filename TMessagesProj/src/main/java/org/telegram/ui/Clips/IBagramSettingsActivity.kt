@@ -90,6 +90,15 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
         items.add(UItem.asButton(ID_NAV_BAR, getString(R.string.IBagramNavBarTitle), navBadge))
         items.add(UItem.asShadow(null))
 
+        val historyBadge = if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isAnyFeatureEnabled()) {
+            getString(R.string.IBagramHistoryEnabledBadge)
+        } else {
+            getString(R.string.IBagramHistoryDisabledBadge)
+        }
+        items.add(UItem.asHeader(getString(R.string.IBagramHistorySection)))
+        items.add(UItem.asButton(ID_MESSAGE_HISTORY, getString(R.string.IBagramHistoryTitle), historyBadge))
+        items.add(UItem.asShadow(null))
+
         val updater = IBagramUpdaterController.getInstance()
         val pendingUpdate = updater.getUpdate()
         val updateBadge = when {
@@ -153,6 +162,7 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
                 dialog.redPositive()
             }
             ID_NAV_BAR -> presentFragment(IBagramNavBarSettingsActivity())
+            ID_MESSAGE_HISTORY -> presentFragment(org.telegram.ui.IBagram.IBagramHistorySettingsActivity())
             ID_AUTO_CHECK_UPDATES -> {
                 updater.isAutoCheckEnabled = !updater.isAutoCheckEnabled
                 listView.adapter.update(true)
@@ -268,5 +278,6 @@ class IBagramSettingsActivity : UniversalFragment(), NotificationCenter.Notifica
         private const val ID_CHECK_UPDATES = 6
         private const val ID_NAV_BAR = 7
         private const val ID_RESET_CLIPS_RECS = 8
+        private const val ID_MESSAGE_HISTORY = 9
     }
 }

@@ -4359,11 +4359,20 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         } else if (id == NotificationCenter.updateMessageMedia) {
             TLRPC.Message message = (TLRPC.Message) args[0];
-            if (message.peer_id.channel_id == 0) {
+            if (message != null && message.peer_id != null && message.peer_id.channel_id == 0) {
                 MessageObject existMessageObject = dialogMessagesByIds.get(message.id);
                 if (existMessageObject != null) {
+                    boolean wasSecret = existMessageObject.isSecretMedia() || existMessageObject.messageOwner.ttl != 0;
                     existMessageObject.messageOwner.media = MessageObject.getMedia(message);
-                    if (MessageObject.getMedia(message).ttl_seconds != 0 && (MessageObject.getMedia(message).photo instanceof TLRPC.TL_photoEmpty || MessageObject.getMedia(message).document instanceof TLRPC.TL_documentEmpty)) {
+                    existMessageObject.messageOwner.attachPath = message.attachPath;
+                    if (wasSecret && message.ttl == 0 && (message.media == null || message.media.ttl_seconds == 0)) {
+                        existMessageObject.messageOwner.ttl = 0;
+                        existMessageObject.messageOwner.destroyTime = 0;
+                        existMessageObject.messageOwner.destroyTimeMillis = 0L;
+                        existMessageObject.forceExpired = false;
+                        existMessageObject.setType();
+                        getNotificationCenter().postNotificationName(NotificationCenter.notificationsSettingsUpdated);
+                    } else if (MessageObject.getMedia(message) != null && MessageObject.getMedia(message).ttl_seconds != 0 && (MessageObject.getMedia(message).photo instanceof TLRPC.TL_photoEmpty || MessageObject.getMedia(message).document instanceof TLRPC.TL_documentEmpty)) {
                         existMessageObject.setType();
                         getNotificationCenter().postNotificationName(NotificationCenter.notificationsSettingsUpdated);
                     }
@@ -6405,8 +6414,19 @@ public class MessagesController extends BaseController implements NotificationCe
             AndroidUtilities.runOnUIThread(() -> {
                 if (task != null) {
                     for (int a = 0, N = task.size(); a < N; a++) {
+                        long did = task.keyAt(a);
                         ArrayList<Integer> mids = task.valueAt(a);
-                        deleteMessages(mids, null, null, task.keyAt(a), 0, true, 0, !mids.isEmpty() && mids.get(0) > 0);
+                        if (mids != null && !mids.isEmpty() && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, did)) {
+                            final ArrayList<Integer> midsCopy = new ArrayList<>(mids);
+                            getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                                ArrayList<Integer> remaining = getMessagesStorage().preserveRemoteDeletedMessages(did, midsCopy, true);
+                                if (!remaining.isEmpty()) {
+                                    AndroidUtilities.runOnUIThread(() -> deleteMessages(remaining, null, null, did, 0, true, 0, remaining.get(0) > 0));
+                                }
+                            });
+                        } else {
+                            deleteMessages(mids, null, null, did, 0, true, 0, !mids.isEmpty() && mids.get(0) > 0);
+                        }
                     }
                 }
                 if (taskMedia != null) {
@@ -6415,13 +6435,20 @@ public class MessagesController extends BaseController implements NotificationCe
                     for (int a = 0, N = taskMedia.size(); a < N; a++) {
                         long dialogId = taskMedia.keyAt(a);
                         ArrayList<Integer> mids = taskMedia.valueAt(a);
+                        boolean preserveMedia = org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, dialogId)
+                                || (DialogObject.isEncryptedDialog(dialogId) && org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, dialogId));
                         if (checkViewer && viewerObject != null && viewerObject.currentAccount == currentAccount && viewerObject.getDialogId() == dialogId && mids.contains(viewerObject.getId())) {
                             final int id = viewerObject.getId();
-                            mids.remove((Integer) id);
-                            viewerObject.forceExpired = true;
-                            final long taskId = createDeleteShowOnceTask(dialogId, id);
-                            SecretMediaViewer.getInstance().setOnClose(() -> doDeleteShowOnceTask(taskId, dialogId, id));
-                            getNotificationCenter().postNotificationName(NotificationCenter.updateMessageMedia, viewerObject.messageOwner);
+                            if (preserveMedia) {
+                                org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                        .recordViewOnceMessageAsync(dialogId, viewerObject.messageOwner);
+                            } else {
+                                mids.remove((Integer) id);
+                                viewerObject.forceExpired = true;
+                                final long taskId = createDeleteShowOnceTask(dialogId, id);
+                                SecretMediaViewer.getInstance().setOnClose(() -> doDeleteShowOnceTask(taskId, dialogId, id));
+                                getNotificationCenter().postNotificationName(NotificationCenter.updateMessageMedia, viewerObject.messageOwner);
+                            }
                         }
                         if (!mids.isEmpty()) {
                             getMessagesStorage().emptyMessagesMedia(dialogId, mids);
@@ -7481,6 +7508,10 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, forAll, 0, topicId);
                 getMessagesStorage().updateDialogsWithDeletedMessages(dialogId, channelId, messages, null);
+                if (dialogId != 0) {
+                    org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                        .removeDeletedMessagesLocally(dialogId, messages, null);
+                }
             }
             getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, messages, channelId, scheduled, false, movedToScheduled, movedToScheduledMessageId);
         } else {
@@ -10235,6 +10266,53 @@ public class MessagesController extends BaseController implements NotificationCe
             }
             if (mode == ChatActivity.MODE_SAVED) {
                 getSavedMessagesController().update(threadMessageId, messagesRes);
+            }
+            if (mode == ChatActivity.MODE_DEFAULT && org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepViewOnceEnabled() && !messagesRes.messages.isEmpty()) {
+                org.telegram.ui.IBagram.IBagramHistoryController voHistory = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                for (int a = 0; a < messagesRes.messages.size(); a++) {
+                    TLRPC.Message m = messagesRes.messages.get(a);
+                    if (m != null && m.id > 0 && org.telegram.ui.IBagram.IBagramHistoryController.isExpiredSecretMedia(m)) {
+                        TLRPC.Message preservedVo = voHistory.getPreservedViewOnceMessageSync(dialogId, m.id);
+                        if (preservedVo != null) {
+                            messagesRes.messages.set(a, preservedVo);
+                        }
+                    }
+                }
+            }
+            if (mode == ChatActivity.MODE_DEFAULT && (threadMessageId == 0 || isTopic) && org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled()) {
+                int minId = Integer.MAX_VALUE;
+                int maxId = Integer.MIN_VALUE;
+                java.util.HashSet<Integer> existingIds = new java.util.HashSet<>(messagesRes.messages.size());
+                for (int a = 0; a < messagesRes.messages.size(); a++) {
+                    int mid = messagesRes.messages.get(a).id;
+                    if (mid > 0) {
+                        existingIds.add(mid);
+                        if (mid < minId) minId = mid;
+                        if (mid > maxId) maxId = mid;
+                    }
+                }
+                int lowerBound = minId != Integer.MAX_VALUE ? minId : ((load_type == 0 && max_id == 0) ? 1 : -1);
+                int upperBound = (load_type == 0 && max_id == 0) ? Integer.MAX_VALUE : maxId;
+                if (lowerBound > 0 && upperBound >= lowerBound) {
+                    ArrayList<TLRPC.Message> preserved = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                        .getDeletedMessagesInRangeSync(dialogId, lowerBound, upperBound, 50);
+                    boolean mergedAny = false;
+                    for (int a = 0; a < preserved.size(); a++) {
+                        TLRPC.Message pm = preserved.get(a);
+                        if (pm != null && pm.id > 0 && !existingIds.contains(pm.id)) {
+                            if (threadMessageId != 0 && MessageObject.getTopicId(currentAccount, pm, true) != threadMessageId) {
+                                continue;
+                            }
+                            messagesRes.messages.add(pm);
+                            existingIds.add(pm.id);
+                            mergedAny = true;
+                        }
+                    }
+                    if (mergedAny) {
+                        Collections.sort(messagesRes.messages, (o1, o2) -> Integer.compare(o2.id, o1.id));
+                        size = messagesRes.messages.size();
+                    }
+                }
             }
         }
 
@@ -14334,6 +14412,9 @@ public class MessagesController extends BaseController implements NotificationCe
         getUserConfig().clearConfig();
         FeedReports.loggedOut(currentAccount);
         SharedPrefsHelper.cleanupAccount(currentAccount);
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isClearOnLogoutEnabled()) {
+            org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount).wipeAccountHistorySync();
+        }
 
         boolean shouldHandle = true;
         ArrayList<NotificationCenter.NotificationCenterDelegate> observers = getNotificationCenter().getObservers(NotificationCenter.appDidLogout);
@@ -19381,7 +19462,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, key, value);
                 }
             }
-            if (deletedMessagesFinal != null) {
+            if (deletedMessagesFinal != null && !org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled()) {
                 for (int a = 0, size = deletedMessagesFinal.size(); a < size; a++) {
                     long dialogId = deletedMessagesFinal.keyAt(a);
                     ArrayList<Integer> arrayList = deletedMessagesFinal.valueAt(a);
@@ -19444,9 +19525,12 @@ public class MessagesController extends BaseController implements NotificationCe
                 for (int a = 0, size = clearHistoryMessagesFinal.size(); a < size; a++) {
                     long key = clearHistoryMessagesFinal.keyAt(a);
                     int id = clearHistoryMessagesFinal.valueAt(a);
-                    long did = -key;
-                    getNotificationCenter().postNotificationName(NotificationCenter.historyCleared, did, id);
-                    ArrayList<MessageObject> objs = dialogMessage.get(did);
+                    long did = key < 0 ? key : -key;
+                    if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did)) {
+                        continue;
+                    }
+                    getNotificationCenter().postNotificationName(NotificationCenter.historyCleared, -key, id);
+                    ArrayList<MessageObject> objs = dialogMessage.get(-key);
                     if (objs != null) {
                         for (int i = 0; i < objs.size(); ++i) {
                             MessageObject obj = objs.get(i);
@@ -19502,12 +19586,51 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         if (deletedMessages != null) {
+            final boolean antiDeleteActive = org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled();
             for (int a = 0, size = deletedMessages.size(); a < size; a++) {
                 long key = deletedMessages.keyAt(a);
                 ArrayList<Integer> arrayList = deletedMessages.valueAt(a);
                 getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(key, arrayList, false, true, 0, 0);
-                    getMessagesStorage().updateDialogsWithDeletedMessages(key, -key, arrayList, dialogIds);
+                    ArrayList<Integer> toDelete = antiDeleteActive
+                        ? getMessagesStorage().preserveRemoteDeletedMessages(key, arrayList)
+                        : arrayList;
+                    if (toDelete == null || toDelete.isEmpty()) {
+                        return;
+                    }
+                    ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(key, toDelete, false, true, 0, 0);
+                    getMessagesStorage().updateDialogsWithDeletedMessages(key, -key, toDelete, dialogIds);
+                    if (antiDeleteActive) {
+                        AndroidUtilities.runOnUIThread(() -> {
+                            getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, toDelete, -key, false);
+                            if (key == 0) {
+                                for (int b = 0, size2 = toDelete.size(); b < size2; b++) {
+                                    Integer id = toDelete.get(b);
+                                    MessageObject obj = dialogMessagesByIds.get(id);
+                                    if (obj != null) {
+                                        obj.deleted = true;
+                                    }
+                                }
+                            } else {
+                                ArrayList<MessageObject> objs = dialogMessage.get(key);
+                                if (objs != null) {
+                                    for (int i = 0; i < objs.size(); ++i) {
+                                        MessageObject obj = objs.get(i);
+                                        if (obj != null) {
+                                            for (int b = 0, size2 = toDelete.size(); b < size2; b++) {
+                                                if (obj.getId() == toDelete.get(b)) {
+                                                    obj.deleted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            LongSparseArray<ArrayList<Integer>> remainingNotifs = new LongSparseArray<>();
+                            remainingNotifs.put(key, toDelete);
+                            getNotificationsController().removeDeletedMessagesFromNotifications(remainingNotifs, false);
+                        });
+                    }
                 });
             }
         }
@@ -19534,6 +19657,9 @@ public class MessagesController extends BaseController implements NotificationCe
                 long key = clearHistoryMessages.keyAt(a);
                 int id = clearHistoryMessages.valueAt(a);
                 getMessagesStorage().getStorageQueue().postRunnable(() -> {
+                    if (getMessagesStorage().preserveRemoteClearedHistory(key, id)) {
+                        return;
+                    }
                     ArrayList<Long> dialogIds = getMessagesStorage().markMessagesAsDeleted(key, id, false, true);
                     getMessagesStorage().updateDialogsWithDeletedMessages(key, -key, new ArrayList<>(), dialogIds);
                 });

@@ -3238,18 +3238,51 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         }
     }
 
+    private boolean hasIBagramClickableTime() {
+        if (currentMessageObject == null || currentMessageObject.getId() <= 0) {
+            return false;
+        }
+        if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowEditCountBadgeEnabled()) {
+            return false;
+        }
+        org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+        if (history.hasEditHistory(currentMessageObject.getDialogId(), currentMessageObject.getId())
+                || history.isMessageDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())
+                || history.isViewOncePreserved(currentMessageObject.getDialogId(), currentMessageObject.getId())) {
+            return true;
+        }
+        if (currentMessagesGroup != null && !currentMessagesGroup.messages.isEmpty()) {
+            for (int a = 0, size = currentMessagesGroup.messages.size(); a < size; a++) {
+                MessageObject gm = currentMessagesGroup.messages.get(a);
+                if (gm != null && gm.getId() > 0 && (history.hasEditHistory(gm.getDialogId(), gm.getId())
+                        || history.isMessageDeleted(gm.getDialogId(), gm.getId())
+                        || history.isViewOncePreserved(gm.getDialogId(), gm.getId()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean checkDateMotionEvent(MotionEvent event) {
-        if (!currentMessageObject.isImportedForward()) {
+        boolean ibagramClickable = hasIBagramClickableTime();
+        if (!currentMessageObject.isImportedForward() && !ibagramClickable) {
             return false;
         }
         int x = (int) getEventX(event);
         int y = (int) getEventY(event);
 
         boolean result = false;
+        int slop = ibagramClickable ? dp(6) : 0;
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
-            if (x >= drawTimeX && x <= drawTimeX + timeWidth && y >= drawTimeY && y <= drawTimeY + dp(20)) {
+            if (x >= drawTimeX - slop && x <= drawTimeX + timeWidth + slop && y >= drawTimeY - slop && y <= drawTimeY + dp(20) + slop) {
                 timePressed = true;
                 result = true;
+                invalidate();
+            }
+        } else if (event.getAction() == MotionEvent.ACTION_CANCEL) {
+            if (timePressed) {
+                timePressed = false;
                 invalidate();
             }
         } else {
@@ -15631,22 +15664,24 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
      * before a cell lays it out (RichWidgetBlock#estimateSafeArea).
      */
     public static String timeString(MessageObject current, MessageObject message, boolean edited, int editDate) {
+        String baseTime;
         if (current.notime || current.isSponsored() || current.isQuickReply() || current.isWelcomeMessage()) {
             return "";
         } else if (current.scheduled && current.messageOwner.date == 0x7FFFFFFE) {
             return "";
         } else if (current.realDate != 0) {
-            return LocaleController.formatSmallDateChat(current.realDate) + ", " + LocaleController.getInstance().getFormatterDay().format((long) (current.realDate) * 1000);
+            baseTime = LocaleController.formatSmallDateChat(current.realDate) + ", " + LocaleController.getInstance().getFormatterDay().format((long) (current.realDate) * 1000);
         } else if (current.isRepostPreview) {
-            return LocaleController.formatSmallDateChat(message.messageOwner.date) + ", " + LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
+            baseTime = LocaleController.formatSmallDateChat(message.messageOwner.date) + ", " + LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
         } else if (edited) {
             if (AppGlobalConfig.getInstance(current.currentAccount).messagePrimaryEditedDate.get()) {
                 if (editDate == 0 && current.isEditing()) {
                     editDate = ConnectionsManager.getInstance(current.currentAccount).getCurrentTime();
                 }
-                return LocaleController.formatPmEditedDate(editDate);
+                baseTime = LocaleController.formatPmEditedDate(editDate);
+            } else {
+                baseTime = getString(R.string.EditedMessage) + " " + LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
             }
-            return getString(R.string.EditedMessage) + " " + LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
         } else if (current.isSaved && current.messageOwner.fwd_from != null && (current.messageOwner.fwd_from.date != 0 || current.messageOwner.fwd_from.saved_date != 0)
                 // A widget keeps its time alone in Saved Messages: the pill over its corner stays short.
                 && !(MessageObject.getMedia(current.messageOwner) instanceof TLRPC.TL_messageMediaWidget)) {
@@ -15654,9 +15689,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             if (date == 0) {
                 date = current.messageOwner.fwd_from.date;
             }
-            return LocaleController.formatSeenDate(date);
+            baseTime = LocaleController.formatSeenDate(date);
+        } else {
+            baseTime = LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
         }
-        return LocaleController.getInstance().getFormatterDay().format((long) (message.messageOwner.date) * 1000);
+        return baseTime;
     }
 
     void measureTime(MessageObject messageObject) {
@@ -15729,6 +15766,43 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         if (currentMessageObject.messageOwner.video_processing_pending) {
             timeString = formatString(R.string.ScheduledTimeApprox, timeString);
         }
+
+        org.telegram.ui.IBagram.IBagramHistoryController ibagramHistory = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+        int ibagramEditCount = 0;
+        boolean ibagramDeleted = false;
+        boolean ibagramViewOnce = false;
+        MessageObject ibagramTarget = messageObject != null ? messageObject : currentMessageObject;
+        if (ibagramTarget != null && org.telegram.ui.IBagram.IBagramHistoryController.isValidMessageId(ibagramTarget.getDialogId(), ibagramTarget.getId())) {
+            ibagramEditCount = ibagramHistory.getEditHistoryCount(ibagramTarget.getDialogId(), ibagramTarget.getId());
+            ibagramDeleted = ibagramHistory.isMessageDeleted(ibagramTarget.getDialogId(), ibagramTarget.getId());
+            ibagramViewOnce = ibagramHistory.isViewOncePreserved(ibagramTarget.getDialogId(), ibagramTarget.getId());
+        }
+        if (currentMessagesGroup != null && !currentMessagesGroup.messages.isEmpty()) {
+            for (int a = 0, size = currentMessagesGroup.messages.size(); a < size; a++) {
+                MessageObject gm = currentMessagesGroup.messages.get(a);
+                if (gm != null && gm.getId() > 0) {
+                    int cnt = ibagramHistory.getEditHistoryCount(gm.getDialogId(), gm.getId());
+                    if (cnt > ibagramEditCount) {
+                        ibagramEditCount = cnt;
+                    }
+                    if (!ibagramDeleted && ibagramHistory.isMessageDeleted(gm.getDialogId(), gm.getId())) {
+                        ibagramDeleted = true;
+                    }
+                    if (!ibagramViewOnce && ibagramHistory.isViewOncePreserved(gm.getDialogId(), gm.getId())) {
+                        ibagramViewOnce = true;
+                    }
+                }
+            }
+        }
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowEditCountBadgeEnabled() && ibagramEditCount > 0 && !TextUtils.isEmpty(timeString)) {
+            String editedWord = getString(R.string.EditedMessage);
+            if (!TextUtils.isEmpty(editedWord) && timeString.contains(editedWord)) {
+                timeString = timeString.replaceFirst(java.util.regex.Pattern.quote(editedWord), editedWord + " (" + ibagramEditCount + ")");
+            } else {
+                timeString = editedWord + " (" + ibagramEditCount + ") " + timeString;
+            }
+        }
+
         if (signString != null) {
             if (messageObject.messageOwner.via_business_bot_id != 0) {
                 currentTimeString = timeString + ", ";
@@ -15739,6 +15813,40 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             }
         } else {
             currentTimeString = timeString;
+        }
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowDeletedMarkEnabled() && (ibagramDeleted || ibagramViewOnce)) {
+            SpannableStringBuilder delSb = new SpannableStringBuilder();
+            boolean overMedia = shouldDrawTimeOnMedia();
+            int markColor = ibagramDeleted
+                ? (overMedia ? 0xFFFF8A80 : getThemedColor(Theme.key_text_RedBold))
+                : (overMedia ? 0xFFFFCC80 : 0xFFE68A00);
+            int markStyle = org.telegram.ui.IBagram.IBagramHistoryPreferences.getDeletedMarkStyle();
+            if (markStyle != org.telegram.ui.IBagram.IBagramHistoryPreferences.DELETED_MARK_TEXT_ONLY) {
+                Drawable markDrawable = ContextCompat.getDrawable(getContext(), ibagramDeleted ? R.drawable.msg_delete : R.drawable.msg_mini_fireon);
+                if (markDrawable != null) {
+                    ColoredImageSpan span = new ColoredImageSpan(markDrawable.mutate());
+                    span.setSize(dp(11.5f));
+                    span.setOverrideColor(markColor);
+                    span.translate(0, dp(0.5f));
+                    delSb.append("d");
+                    delSb.setSpan(span, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    if (markStyle == org.telegram.ui.IBagram.IBagramHistoryPreferences.DELETED_MARK_ICON_TEXT || !TextUtils.isEmpty(currentTimeString)) {
+                        delSb.append(" ");
+                    }
+                }
+            }
+            if (markStyle != org.telegram.ui.IBagram.IBagramHistoryPreferences.DELETED_MARK_ICON_ONLY) {
+                int labelStart = delSb.length();
+                delSb.append(getString(ibagramDeleted ? R.string.IBagramDeletedMark : R.string.IBagramViewOnceMark));
+                if (!TextUtils.isEmpty(currentTimeString)) {
+                    delSb.append(" · ");
+                }
+                delSb.setSpan(new android.text.style.ForegroundColorSpan(markColor), labelStart, delSb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            if (currentTimeString != null) {
+                delSb.append(currentTimeString);
+            }
+            currentTimeString = delSb;
         }
         if (currentMessageObject.isStakedDice()) {
             currentTimeString = TextUtils.concat("💎", StarsIntroActivity.formatTON(currentMessageObject.getStakedDiceAmount()), "  ", currentTimeString);
@@ -15769,7 +15877,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 currentTimeString = TextUtils.concat(formatString(R.string.MessageScheduledRepeatSeconds, period), ", ", currentTimeString);
             }
         }
-        timeTextWidth = timeWidth = (int) Math.ceil(Theme.chat_timePaint.measureText(currentTimeString, 0, currentTimeString == null ? 0 : currentTimeString.length()));
+        if (currentTimeString instanceof Spanned) {
+            timeTextWidth = timeWidth = (int) Math.ceil(Layout.getDesiredWidth(currentTimeString, Theme.chat_timePaint));
+        } else {
+            timeTextWidth = timeWidth = (int) Math.ceil(Theme.chat_timePaint.measureText(currentTimeString, 0, currentTimeString == null ? 0 : currentTimeString.length()));
+        }
         if (currentMessageObject.scheduled && currentMessageObject.messageOwner.date == 0x7FFFFFFE || currentMessageObject.notime) {
             timeWidth -= dp(8);
         }
@@ -17527,6 +17639,27 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         return right;
     }
 
+    private boolean isIBagramDeletedBubble() {
+        if (currentMessageObject == null) {
+            return false;
+        }
+        org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+        if (org.telegram.ui.IBagram.IBagramHistoryController.isValidMessageId(currentMessageObject.getDialogId(), currentMessageObject.getId())
+                && history.isMessageDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())) {
+            return true;
+        }
+        if (currentMessagesGroup != null && currentMessagesGroup.messages != null) {
+            for (int i = 0; i < currentMessagesGroup.messages.size(); i++) {
+                MessageObject gm = currentMessagesGroup.messages.get(i);
+                if (gm != null && org.telegram.ui.IBagram.IBagramHistoryController.isValidMessageId(gm.getDialogId(), gm.getId())
+                        && history.isMessageDeleted(gm.getDialogId(), gm.getId())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     @SuppressLint("WrongCall")
     @Override
     protected void onDraw(Canvas canvas) {
@@ -17551,9 +17684,12 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             return;
         }
 
-        final int sponosoredAlpha = (int) (255 * (1f - isSponsoredMessageHidden.getFloatValue()));
+        int sponosoredAlpha = (int) (255 * (1f - isSponsoredMessageHidden.getFloatValue()));
         if (sponosoredAlpha == 0) {
             return;
+        }
+        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isGhostBubbleEnabled() && isIBagramDeletedBubble()) {
+            sponosoredAlpha = Math.round(sponosoredAlpha * 0.62f);
         }
 
         final int restore = canvas.getSaveCount();
@@ -17776,7 +17912,14 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
     }
 
     public void drawBackgroundInternal(Canvas canvas, boolean fromParent) {
+        int ghostRestore = -1;
+        if (fromParent && org.telegram.ui.IBagram.IBagramHistoryPreferences.isGhostBubbleEnabled() && isIBagramDeletedBubble()) {
+            ghostRestore = canvas.saveLayerAlpha(0, 0, getMeasuredWidth(), getMeasuredHeight(), Math.round(255 * 0.62f));
+        }
         drawBackgroundInternal(canvas, fromParent, false);
+        if (ghostRestore != -1) {
+            canvas.restoreToCount(ghostRestore);
+        }
     }
 
     @SuppressLint("WrongCall")

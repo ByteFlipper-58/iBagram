@@ -5202,6 +5202,10 @@ public class MessagesStorage extends BaseController {
             SQLitePreparedStatement state6 = null;
             try {
                 if (messagesOnly == 3) {
+                    if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled()
+                            && org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount).getDialogDeletedCount(did) > 0) {
+                        return;
+                    }
                     int lastMid = -1;
                     cursor = database.queryFinalized("SELECT last_mid FROM dialogs WHERE did = " + did);
                     if (cursor.next()) {
@@ -5372,6 +5376,158 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    private void diffEditedMessagesMultiDialogBeforeWriteLocked(ArrayList<TLRPC.Message> incoming) {
+        if (incoming == null || incoming.isEmpty() || !org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepEditsEnabled()) {
+            return;
+        }
+        LongSparseArray<ArrayList<TLRPC.Message>> byDialog = null;
+        for (int i = 0, n = incoming.size(); i < n; i++) {
+            TLRPC.Message m = incoming.get(i);
+            if (m == null || m.id <= 0) continue;
+            if (m.edit_date <= 0 && (m.flags & TLRPC.MESSAGE_FLAG_EDITED) == 0) continue;
+            long did = MessageObject.getDialogId(m);
+            if (did == 0 || !org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepEdits(currentAccount, did)) continue;
+            if (byDialog == null) {
+                byDialog = new LongSparseArray<>();
+            }
+            ArrayList<TLRPC.Message> list = byDialog.get(did);
+            if (list == null) {
+                list = new ArrayList<>();
+                byDialog.put(did, list);
+            }
+            list.add(m);
+        }
+        if (byDialog != null) {
+            for (int i = 0, n = byDialog.size(); i < n; i++) {
+                diffEditedMessagesBeforeWriteLocked(byDialog.keyAt(i), byDialog.valueAt(i));
+            }
+        }
+    }
+
+    private void diffEditedMessagesBeforeWriteLocked(long dialogId, ArrayList<TLRPC.Message> incoming) {
+        if (dialogId == 0 || incoming == null || incoming.isEmpty()) {
+            return;
+        }
+        if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepEdits(currentAccount, dialogId)) {
+            return;
+        }
+        ArrayList<Integer> editedIds = null;
+        SparseArray<TLRPC.Message> newEditedById = null;
+        for (int a = 0, count = incoming.size(); a < count; a++) {
+            TLRPC.Message m = incoming.get(a);
+            if (m != null && m.id > 0 && (m.edit_date > 0 || (m.flags & TLRPC.MESSAGE_FLAG_EDITED) != 0)) {
+                if (editedIds == null) {
+                    editedIds = new ArrayList<>();
+                    newEditedById = new SparseArray<>();
+                }
+                if (newEditedById.get(m.id) == null) {
+                    editedIds.add(m.id);
+                }
+                newEditedById.put(m.id, m);
+            }
+        }
+        if (editedIds == null || editedIds.isEmpty()) {
+            return;
+        }
+        SQLiteCursor editCursor = null;
+        try {
+            long selfId = getUserConfig().getClientUserId();
+            editCursor = database.queryFinalized(String.format(Locale.US, "SELECT mid, data FROM messages_v2 WHERE uid = %d AND mid IN(%s)", dialogId, TextUtils.join(",", editedIds)));
+            org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+            while (editCursor.next()) {
+                int mid = editCursor.intValue(0);
+                NativeByteBuffer oldData = editCursor.byteBufferValue(1);
+                if (oldData != null) {
+                    TLRPC.Message oldMsg = TLRPC.Message.TLdeserialize(oldData, oldData.readInt32(false), false);
+                    if (oldMsg != null) {
+                        oldMsg.readAttachPath(oldData, selfId);
+                    }
+                    oldData.reuse();
+                    TLRPC.Message newMsg = newEditedById.get(mid);
+                    if (oldMsg != null && newMsg != null) {
+                        history.recordEditRevision(dialogId, oldMsg, newMsg);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        } finally {
+            if (editCursor != null) {
+                editCursor.dispose();
+            }
+        }
+    }
+
+    private void diffMissingDeletedMessagesInPageLocked(long dialogId, ArrayList<TLRPC.Message> serverMessages, boolean includeNewerThanMax) {
+        if (dialogId == 0 || DialogObject.isEncryptedDialog(dialogId) || serverMessages == null || serverMessages.isEmpty()) {
+            return;
+        }
+        if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, dialogId)) {
+            return;
+        }
+        HashSet<Integer> returnedIds = new HashSet<>(serverMessages.size());
+        int minId = Integer.MAX_VALUE;
+        int maxId = Integer.MIN_VALUE;
+        for (int i = 0, n = serverMessages.size(); i < n; i++) {
+            TLRPC.Message m = serverMessages.get(i);
+            if (m != null && m.id > 0) {
+                returnedIds.add(m.id);
+                if (m.id < minId) minId = m.id;
+                if (m.id > maxId) maxId = m.id;
+            }
+        }
+        if (returnedIds.isEmpty()) return;
+        if (!includeNewerThanMax && (returnedIds.size() < 2 || maxId <= minId + 1)) return;
+
+        SQLiteCursor delCursor = null;
+        try {
+            long selfId = getUserConfig().getClientUserId();
+            long nowSec = System.currentTimeMillis() / 1000L;
+            boolean ignoreOwn = org.telegram.ui.IBagram.IBagramHistoryPreferences.isIgnoreOwnMessagesEnabled();
+            org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+            String sql = includeNewerThanMax
+                    ? String.format(Locale.US, "SELECT mid, data, date FROM messages_v2 WHERE uid = %d AND mid > %d AND send_state = 0", dialogId, minId)
+                    : String.format(Locale.US, "SELECT mid, data, date FROM messages_v2 WHERE uid = %d AND mid > %d AND mid < %d AND send_state = 0", dialogId, minId, maxId);
+            delCursor = database.queryFinalized(sql);
+            boolean anyRecorded = false;
+            while (delCursor.next()) {
+                int mid = delCursor.intValue(0);
+                if (mid <= 0 || returnedIds.contains(mid)) continue;
+                int msgDate = delCursor.intValue(2);
+                if (mid > maxId && nowSec - msgDate < 10L) continue;
+                if (history.isMessageDeleted(dialogId, mid) || history.isViewOncePreserved(dialogId, mid)) continue;
+                NativeByteBuffer oldData = delCursor.byteBufferValue(1);
+                if (oldData != null) {
+                    TLRPC.Message oldMsg = TLRPC.Message.TLdeserialize(oldData, oldData.readInt32(false), false);
+                    if (oldMsg != null) {
+                        oldMsg.readAttachPath(oldData, selfId);
+                    }
+                    oldData.reuse();
+                    if (oldMsg == null || oldMsg instanceof TLRPC.TL_messageEmpty || oldMsg instanceof TLRPC.TL_messageService || oldMsg.from_scheduled) {
+                        continue;
+                    }
+                    if (ignoreOwn && oldMsg.out) {
+                        continue;
+                    }
+                    oldMsg.id = mid;
+                    oldMsg.dialog_id = dialogId;
+                    history.recordDeletedMessage(dialogId, oldMsg, nowSec);
+                    anyRecorded = true;
+                }
+            }
+            if (anyRecorded) {
+                AndroidUtilities.runOnUIThread(() ->
+                        getNotificationCenter().postNotificationName(NotificationCenter.ibagramHistoryUpdated, dialogId, 0));
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        } finally {
+            if (delCursor != null) {
+                delCursor.dispose();
+            }
+        }
+    }
+
     public void resetDialogs(TLRPC.messages_Dialogs dialogsRes, int messagesCount, int seq, int newPts, int date, int qts, LongSparseArray<TLRPC.Dialog> new_dialogs_dict, LongSparseArray<ArrayList<MessageObject>> new_dialogMessage, TLRPC.Message lastMessage, int dialogsCount) {
         storageQueue.postRunnable(() -> {
             SQLiteCursor cursor = null;
@@ -5419,6 +5575,49 @@ public class MessagesStorage extends BaseController {
                 cursor.dispose();
                 cursor = null;
                 String ids = "(" + TextUtils.join(",", dids) + ")";
+
+                diffEditedMessagesMultiDialogBeforeWriteLocked(dialogsRes.messages);
+                if (org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled() && dialogsRes.dialogs != null) {
+                    long selfId = getUserConfig().getClientUserId();
+                    long nowSec = System.currentTimeMillis() / 1000L;
+                    boolean ignoreOwn = org.telegram.ui.IBagram.IBagramHistoryPreferences.isIgnoreOwnMessagesEnabled();
+                    org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                    for (int a = 0, n = dialogsRes.dialogs.size(); a < n; a++) {
+                        TLRPC.Dialog dialog = dialogsRes.dialogs.get(a);
+                        if (dialog == null || DialogObject.isEncryptedDialog(dialog.id) || dialog.top_message <= 0) continue;
+                        if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, dialog.id)) continue;
+                        SQLiteCursor topDelCursor = null;
+                        try {
+                            topDelCursor = database.queryFinalized(String.format(Locale.US, "SELECT mid, data, date FROM messages_v2 WHERE uid = %d AND mid > %d AND send_state = 0", dialog.id, dialog.top_message));
+                            while (topDelCursor.next()) {
+                                int mid = topDelCursor.intValue(0);
+                                int msgDate = topDelCursor.intValue(2);
+                                if (mid <= 0 || nowSec - msgDate < 10L) continue;
+                                if (history.isMessageDeleted(dialog.id, mid) || history.isViewOncePreserved(dialog.id, mid)) continue;
+                                NativeByteBuffer oldData = topDelCursor.byteBufferValue(1);
+                                if (oldData != null) {
+                                    TLRPC.Message oldMsg = TLRPC.Message.TLdeserialize(oldData, oldData.readInt32(false), false);
+                                    if (oldMsg != null) {
+                                        oldMsg.readAttachPath(oldData, selfId);
+                                    }
+                                    oldData.reuse();
+                                    if (oldMsg == null || oldMsg instanceof TLRPC.TL_messageEmpty || oldMsg instanceof TLRPC.TL_messageService || oldMsg.from_scheduled) {
+                                        continue;
+                                    }
+                                    if (ignoreOwn && oldMsg.out) continue;
+                                    oldMsg.id = mid;
+                                    oldMsg.dialog_id = dialog.id;
+                                    history.recordDeletedMessage(dialog.id, oldMsg, nowSec);
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            if (topDelCursor != null) {
+                                topDelCursor.dispose();
+                            }
+                        }
+                    }
+                }
 
                 database.beginTransaction();
                 database.executeFast("DELETE FROM chat_pinned_count WHERE uid IN " + ids).stepThis().dispose();
@@ -5554,6 +5753,27 @@ public class MessagesStorage extends BaseController {
                         message.readAttachPath(data, getUserConfig().clientUserId);
                         data.reuse();
                         if (message.media != null) {
+                            message.id = cursor.intValue(1);
+                            message.date = cursor.intValue(2);
+                            message.dialog_id = cursor.longValue(3);
+                            if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepViewOnce(currentAccount, dialogId)) {
+                                boolean isViewerShowingThis = false;
+                                if (org.telegram.ui.SecretMediaViewer.hasInstance() && org.telegram.ui.SecretMediaViewer.getInstance().isVisible()) {
+                                    MessageObject viewerObj = org.telegram.ui.SecretMediaViewer.getInstance().getCurrentMessageObject();
+                                    isViewerShowingThis = viewerObj != null && viewerObj.getDialogId() == dialogId && viewerObj.getId() == message.id;
+                                }
+                                TLRPC.Message preservedVo = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                    .preserveViewOnceMessageSync(dialogId, message, !isViewerShowingThis);
+                                if (preservedVo != null) {
+                                    NativeByteBuffer customParams = cursor.byteBufferValue(4);
+                                    if (customParams != null) {
+                                        MessageCustomParamsHelper.readLocalParams(preservedVo, customParams);
+                                        customParams.reuse();
+                                    }
+                                    messages.add(preservedVo);
+                                    continue;
+                                }
+                            }
                             if (!addFilesToDelete(message, filesToDelete, idsToDelete, namesToDelete, true)) {
                                 continue;
                             } else {
@@ -5564,9 +5784,6 @@ public class MessagesStorage extends BaseController {
                                 }
                             }
                             message.media.flags = message.media.flags & ~1;
-                            message.id = cursor.intValue(1);
-                            message.date = cursor.intValue(2);
-                            message.dialog_id = cursor.longValue(3);
                             NativeByteBuffer customParams = cursor.byteBufferValue(4);
                             if (customParams != null) {
                                 MessageCustomParamsHelper.readLocalParams(message, customParams);
@@ -12370,6 +12587,9 @@ public class MessagesStorage extends BaseController {
                 cursor.dispose();
                 cursor = null;
 
+                diffEditedMessagesBeforeWriteLocked(did, difference.messages);
+                diffMissingDeletedMessagesInPageLocked(did, difference.messages, true);
+
                 database.executeFast("DELETE FROM chat_pinned_count WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM chat_pinned_v2 WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM messages_v2 WHERE uid = " + did).stepThis().dispose();
@@ -13120,6 +13340,8 @@ public class MessagesStorage extends BaseController {
                 HashMap<TopicKey, ArrayList<Integer>> messagesMediaIdsMapTopics = new HashMap<>();
                 ArrayList<TLRPC.Message> createNewTopics = null;
                 ArrayList<TLRPC.Message> changedSavedMessages = null;
+
+                diffEditedMessagesMultiDialogBeforeWriteLocked(messages);
 
                 state_messages = database.executeFast("REPLACE INTO messages_v2 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)");
                 state_messages_topic = database.executeFast("REPLACE INTO messages_topics VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)");
@@ -15414,7 +15636,15 @@ public class MessagesStorage extends BaseController {
                     for (int a = 0, N = dialogs.size(); a < N; a++) {
                         long dialogId = dialogs.keyAt(a);
                         ArrayList<Integer> mids = dialogs.valueAt(a);
-                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, mids, 0L, false));
+                        if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, dialogId)
+                                || org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, dialogId)) {
+                            mids = preserveRemoteDeletedMessages(dialogId, mids, true);
+                        }
+                        if (mids.isEmpty()) {
+                            continue;
+                        }
+                        final ArrayList<Integer> finalMids = mids;
+                        AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.messagesDeleted, finalMids, 0L, false));
                         updateDialogsWithReadMessagesInternal(mids, null, null, null, null);
                         markMessagesAsDeletedInternal(dialogId, mids, true, 0, 0);
                         updateDialogsWithDeletedMessagesInternal(dialogId, 0, mids, null);
@@ -16274,6 +16504,305 @@ public class MessagesStorage extends BaseController {
             return markMessagesAsDeletedInternal(dialogId, messages, deleteFiles, mode, topicId);
         }
         return null;
+    }
+
+    public ArrayList<Integer> preserveRemoteDeletedMessages(long key, ArrayList<Integer> messages) {
+        return preserveRemoteDeletedMessages(key, messages, false);
+    }
+
+    public ArrayList<Integer> preserveRemoteDeletedMessages(long key, ArrayList<Integer> messages, boolean isAutoDeleteOrSecret) {
+        ArrayList<Integer> remaining = new ArrayList<>(messages);
+        if (messages == null || messages.isEmpty()) {
+            return remaining;
+        }
+        if (isAutoDeleteOrSecret) {
+            if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepAutoDeleteTimerEnabled()
+                    && !org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled()) {
+                return remaining;
+            }
+        } else if (!org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepDeletedEnabled()) {
+            return remaining;
+        }
+        SQLiteCursor cursor = null;
+        SQLitePreparedStatement state = null;
+        try {
+            long currentUser = getUserConfig().getClientUserId();
+            boolean ignoreOwn = org.telegram.ui.IBagram.IBagramHistoryPreferences.isIgnoreOwnMessagesEnabled();
+            String ids = TextUtils.join(",", messages);
+            if (key != 0) {
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, data, read_state, out, mid FROM messages_v2 WHERE mid IN(%s) AND uid = %d", ids, key));
+            } else {
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT uid, data, read_state, out, mid FROM messages_v2 WHERE mid IN(%s) AND is_channel = 0", ids));
+            }
+            LongSparseArray<ArrayList<Integer>> preservedByDialog = new LongSparseArray<>();
+            LongSparseArray<int[]> unreadDecrements = new LongSparseArray<>();
+            long nowSec = System.currentTimeMillis() / 1000L;
+            org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+
+            while (cursor.next()) {
+                long did = cursor.longValue(0);
+                int mid = cursor.intValue(4);
+                boolean shouldKeep = isAutoDeleteOrSecret
+                        ? (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, did)
+                            || org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did))
+                        : org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did);
+                if (!shouldKeep) {
+                    continue;
+                }
+                if (ignoreOwn && cursor.intValue(3) == 1) {
+                    continue;
+                }
+                NativeByteBuffer data = cursor.byteBufferValue(1);
+                if (data == null) {
+                    continue;
+                }
+                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                if (message != null) {
+                    message.readAttachPath(data, currentUser);
+                }
+                data.reuse();
+                if (message == null || message instanceof TLRPC.TL_messageEmpty || message instanceof TLRPC.TL_messageService) {
+                    continue;
+                }
+                if (ignoreOwn && message.out) {
+                    continue;
+                }
+                message.dialog_id = did;
+                history.recordDeletedMessage(did, message, nowSec);
+                remaining.remove(Integer.valueOf(mid));
+
+                ArrayList<Integer> list = preservedByDialog.get(did);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    preservedByDialog.put(did, list);
+                }
+                list.add(mid);
+
+                if (did != currentUser && cursor.intValue(3) == 0) {
+                    int readState = cursor.intValue(2);
+                    int[] dec = unreadDecrements.get(did);
+                    if (dec == null) {
+                        dec = new int[2];
+                        unreadDecrements.put(did, dec);
+                    }
+                    if (readState == 0 || readState == 2) {
+                        dec[0]++;
+                    }
+                    if (readState < 2) {
+                        dec[1]++;
+                    }
+                }
+            }
+            cursor.dispose();
+            cursor = null;
+
+            if (preservedByDialog.size() > 0) {
+                if (unreadDecrements.size() > 0) {
+                    database.beginTransaction();
+                    for (int a = 0; a < unreadDecrements.size(); a++) {
+                        long did = unreadDecrements.keyAt(a);
+                        int[] dec = unreadDecrements.valueAt(a);
+                        if (dec[0] <= 0 && dec[1] <= 0) {
+                            continue;
+                        }
+                        cursor = database.queryFinalized("SELECT unread_count, unread_count_i FROM dialogs WHERE did = " + did);
+                        int oldUnread = 0;
+                        int oldMentions = 0;
+                        boolean exists = false;
+                        if (cursor.next()) {
+                            exists = true;
+                            oldUnread = cursor.intValue(0);
+                            oldMentions = cursor.intValue(1);
+                        }
+                        cursor.dispose();
+                        cursor = null;
+                        if (exists) {
+                            int newUnread = Math.max(0, oldUnread - dec[0]);
+                            int newMentions = Math.max(0, oldMentions - dec[1]);
+                            state = database.executeFast("UPDATE dialogs SET unread_count = ?, unread_count_i = ? WHERE did = ?");
+                            state.requery();
+                            state.bindInteger(1, newUnread);
+                            state.bindInteger(2, newMentions);
+                            state.bindLong(3, did);
+                            state.step();
+                            state.dispose();
+                            state = null;
+                        }
+                    }
+                    database.commitTransaction();
+                }
+
+                final LongSparseArray<ArrayList<Integer>> preservedFinal = preservedByDialog;
+                final LongSparseArray<int[]> unreadFinal = unreadDecrements;
+                AndroidUtilities.runOnUIThread(() -> {
+                    LongSparseArray<ArrayList<Integer>> notifMap = new LongSparseArray<>();
+                    for (int a = 0; a < preservedFinal.size(); a++) {
+                        long did = preservedFinal.keyAt(a);
+                        ArrayList<Integer> mids = preservedFinal.valueAt(a);
+                        int[] dec = unreadFinal.get(did);
+                        if (dec != null && (dec[0] > 0 || dec[1] > 0)) {
+                            TLRPC.Dialog dialog = getMessagesController().dialogs_dict.get(did);
+                            if (dialog != null) {
+                                dialog.unread_count = Math.max(0, dialog.unread_count - dec[0]);
+                                dialog.unread_mentions_count = Math.max(0, dialog.unread_mentions_count - dec[1]);
+                            }
+                        }
+                        long notifKey = DialogObject.isChatDialog(did) && ChatObject.isChannel(getMessagesController().getChat(-did)) ? did : 0L;
+                        ArrayList<Integer> nm = notifMap.get(notifKey);
+                        if (nm == null) {
+                            nm = new ArrayList<>();
+                            notifMap.put(notifKey, nm);
+                        }
+                        nm.addAll(mids);
+                        getNotificationCenter().postNotificationName(NotificationCenter.ibagramMessagesMarkedDeleted, did, mids);
+                    }
+                    if (notifMap.size() > 0) {
+                        getNotificationsController().removeDeletedMessagesFromNotifications(notifMap, false);
+                    }
+                    int updateFlags = MessagesController.UPDATE_MASK_MESSAGE_TEXT;
+                    if (unreadFinal.size() > 0) {
+                        updateFlags |= MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE;
+                    }
+                    getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, updateFlags);
+                });
+            }
+        } catch (Exception e) {
+            checkSQLException(e);
+        } finally {
+            if (cursor != null) {
+                cursor.dispose();
+            }
+            if (state != null) {
+                state.dispose();
+            }
+        }
+        return remaining;
+    }
+
+    /**
+     * Intercepts remote clear-history updates (e.g. TL_updateChannelAvailableMessages) when Anti-Delete
+     * is enabled for the dialog, preserving all local messages up to maxId instead of wiping them.
+     *
+     * @return true if the clear-history was intercepted and preserved locally; false to proceed with deletion
+     */
+    public boolean preserveRemoteClearedHistory(long key, int maxId) {
+        return preserveRemoteClearedHistory(key, maxId, false);
+    }
+
+    public boolean preserveRemoteClearedHistory(long key, int maxId, boolean isSecretFlush) {
+        if (!isSecretFlush && maxId <= 0) {
+            return false;
+        }
+        long did = DialogObject.isEncryptedDialog(key) ? key : (key < 0 ? key : -key);
+        boolean shouldKeep = isSecretFlush
+                ? (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, did)
+                    || org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did))
+                : org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did);
+        if (!shouldKeep) {
+            return false;
+        }
+        SQLiteCursor cursor = null;
+        SQLitePreparedStatement state = null;
+        try {
+            long currentUser = getUserConfig().getClientUserId();
+            boolean ignoreOwn = org.telegram.ui.IBagram.IBagramHistoryPreferences.isIgnoreOwnMessagesEnabled();
+            if (isSecretFlush || DialogObject.isEncryptedDialog(did)) {
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT mid, data, read_state, out FROM messages_v2 WHERE uid = %d", did));
+            } else {
+                cursor = database.queryFinalized(String.format(Locale.US, "SELECT mid, data, read_state, out FROM messages_v2 WHERE uid = %d AND mid <= %d", did, maxId));
+            }
+            ArrayList<Integer> preservedIds = new ArrayList<>();
+            int unreadDec = 0;
+            int mentionsDec = 0;
+            long nowSec = System.currentTimeMillis() / 1000L;
+            org.telegram.ui.IBagram.IBagramHistoryController history = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+            while (cursor.next()) {
+                int mid = cursor.intValue(0);
+                if (ignoreOwn && cursor.intValue(3) == 1) {
+                    continue;
+                }
+                NativeByteBuffer data = cursor.byteBufferValue(1);
+                if (data == null) {
+                    continue;
+                }
+                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                if (message != null) {
+                    message.readAttachPath(data, currentUser);
+                }
+                data.reuse();
+                if (message == null || message instanceof TLRPC.TL_messageEmpty || message instanceof TLRPC.TL_messageService) {
+                    continue;
+                }
+                if (ignoreOwn && message.out) {
+                    continue;
+                }
+                message.dialog_id = did;
+                history.recordDeletedMessage(did, message, nowSec);
+                preservedIds.add(mid);
+                if (did != currentUser && cursor.intValue(3) == 0) {
+                    int readState = cursor.intValue(2);
+                    if (readState == 0 || readState == 2) unreadDec++;
+                    if (readState < 2) mentionsDec++;
+                }
+            }
+            cursor.dispose();
+            cursor = null;
+
+            if (unreadDec > 0 || mentionsDec > 0) {
+                cursor = database.queryFinalized("SELECT unread_count, unread_count_i FROM dialogs WHERE did = " + did);
+                int oldUnread = 0;
+                int oldMentions = 0;
+                boolean exists = false;
+                if (cursor.next()) {
+                    exists = true;
+                    oldUnread = cursor.intValue(0);
+                    oldMentions = cursor.intValue(1);
+                }
+                cursor.dispose();
+                cursor = null;
+                if (exists) {
+                    state = database.executeFast("UPDATE dialogs SET unread_count = ?, unread_count_i = ? WHERE did = ?");
+                    state.requery();
+                    state.bindInteger(1, Math.max(0, oldUnread - unreadDec));
+                    state.bindInteger(2, Math.max(0, oldMentions - mentionsDec));
+                    state.bindLong(3, did);
+                    state.step();
+                    state.dispose();
+                    state = null;
+                }
+            }
+
+            if (!preservedIds.isEmpty()) {
+                final int finalUnreadDec = unreadDec;
+                final int finalMentionsDec = mentionsDec;
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (finalUnreadDec > 0 || finalMentionsDec > 0) {
+                        TLRPC.Dialog dialog = getMessagesController().dialogs_dict.get(did);
+                        if (dialog != null) {
+                            dialog.unread_count = Math.max(0, dialog.unread_count - finalUnreadDec);
+                            dialog.unread_mentions_count = Math.max(0, dialog.unread_mentions_count - finalMentionsDec);
+                        }
+                    }
+                    getNotificationCenter().postNotificationName(NotificationCenter.ibagramMessagesMarkedDeleted, did, preservedIds);
+                    int mask = MessagesController.UPDATE_MASK_MESSAGE_TEXT;
+                    if (finalUnreadDec > 0 || finalMentionsDec > 0) {
+                        mask |= MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE;
+                    }
+                    getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, mask);
+                });
+            }
+            return true;
+        } catch (Exception e) {
+            checkSQLException(e);
+            return false;
+        } finally {
+            if (cursor != null) {
+                cursor.dispose();
+            }
+            if (state != null) {
+                state.dispose();
+            }
+        }
     }
 
     private ArrayList<Long> markMessagesAsDeletedInternal(long channelId, int mid, boolean deleteFiles) {
@@ -17214,8 +17743,28 @@ public class MessagesStorage extends BaseController {
                         database.executeFast("DELETE FROM tag_message_id WHERE mid IN (" + TextUtils.join(",", ids) + ")").stepThis().dispose();
                         state_messages_tags = database.executeFast("REPLACE INTO tag_message_id VALUES(?, ?, ?, ?)");
                     }
+                    if (load_type != -2 && mode == 0 && count > 0) {
+                        diffEditedMessagesBeforeWriteLocked(dialogId, messages.messages);
+                        if (threadMessageId == 0 && (load_type == LOAD_BACKWARD
+                                || load_type == LOAD_FORWARD
+                                || load_type == LOAD_AROUND_MESSAGE
+                                || load_type == LOAD_FROM_UNREAD
+                                || load_type == LOAD_AROUND_DATE)) {
+                            diffMissingDeletedMessagesInPageLocked(dialogId, messages.messages, load_type == LOAD_BACKWARD && max_id == 0);
+                        }
+                    }
                     for (int a = 0; a < count; a++) {
                         TLRPC.Message message = messages.messages.get(a);
+                        if (mode == 0 && message != null && message.id > 0
+                                && org.telegram.ui.IBagram.IBagramHistoryPreferences.isKeepViewOnceEnabled()
+                                && org.telegram.ui.IBagram.IBagramHistoryController.isExpiredSecretMedia(message)) {
+                            TLRPC.Message preservedVo = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                .getPreservedViewOnceMessageSync(dialogId, message.id);
+                            if (preservedVo != null) {
+                                message = preservedVo;
+                                messages.messages.set(a, preservedVo);
+                            }
+                        }
                         if (lastMessageId == null && message != null || lastMessageId != null && lastMessageId < message.id) {
                             lastMessageId = message.id;
                             lastMessageGroupId = (message.flags & 131072) != 0 ? message.grouped_id : null;
@@ -17234,6 +17783,8 @@ public class MessagesStorage extends BaseController {
                                     TLRPC.Message oldMessage = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
                                     oldMessage.readAttachPath(data, getUserConfig().clientUserId);
                                     data.reuse();
+                                    org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount)
+                                        .recordEditRevision(MessageObject.getDialogId(message), oldMessage, message);
                                     if (reactionUpdates != null) {
                                         reactionUpdates.add(new SavedReactionsUpdate(selfId, oldMessage, message));
                                     }

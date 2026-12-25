@@ -2142,6 +2142,45 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 }
             }
 
+            if (!isFolderCell() && !isForumCell() && !isDialogFolder() && draftMessage == null && message != null
+                    && org.telegram.ui.IBagram.IBagramHistoryController.isValidMessageId(currentDialogId, message.getId())
+                    && org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowDeletedMarkEnabled()
+                    && org.telegram.ui.IBagram.IBagramHistoryPreferences.isShowDeletedInDialogsEnabled()) {
+                org.telegram.ui.IBagram.IBagramHistoryController hCtrl = org.telegram.ui.IBagram.IBagramHistoryController.getInstance(currentAccount);
+                boolean isDel = hCtrl.isMessageDeleted(currentDialogId, message.getId());
+                boolean isVo = !isDel && hCtrl.isViewOncePreserved(currentDialogId, message.getId());
+                if (isDel || isVo) {
+                    SpannableStringBuilder delBuilder = new SpannableStringBuilder();
+                    int markColor = isDel ? Theme.getColor(Theme.key_text_RedBold, resourcesProvider) : 0xFFE68A00;
+                    int markStyle = org.telegram.ui.IBagram.IBagramHistoryPreferences.getDeletedMarkStyle();
+                    if (markStyle != org.telegram.ui.IBagram.IBagramHistoryPreferences.DELETED_MARK_TEXT_ONLY) {
+                        Drawable markDrawable = ContextCompat.getDrawable(getContext(), isDel ? R.drawable.msg_delete : R.drawable.msg_mini_fireon);
+                        if (markDrawable != null) {
+                            ColoredImageSpan iconSpan = new ColoredImageSpan(markDrawable.mutate());
+                            iconSpan.setSize(dp(13));
+                            iconSpan.setOverrideColor(markColor);
+                            iconSpan.translate(0, dp(0.5f));
+                            delBuilder.append("d");
+                            delBuilder.setSpan(iconSpan, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                            delBuilder.append(" ");
+                        }
+                    }
+                    if (markStyle != org.telegram.ui.IBagram.IBagramHistoryPreferences.DELETED_MARK_ICON_ONLY) {
+                        int labelStart = delBuilder.length();
+                        delBuilder.append(getString(isDel ? R.string.IBagramDeletedMark : R.string.IBagramViewOnceMark));
+                        if (!TextUtils.isEmpty(messageString)) {
+                            delBuilder.append(" · ");
+                        }
+                        delBuilder.setSpan(new android.text.style.ForegroundColorSpan(markColor), labelStart, delBuilder.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    }
+                    if (messageString != null) {
+                        delBuilder.append(messageString);
+                    }
+                    messageString = delBuilder;
+                    checkMessage = false;
+                }
+            }
+
             if (!TextUtils.isEmpty(customMessage)) {
                 timeString = "";
             } else if (draftMessage != null) {

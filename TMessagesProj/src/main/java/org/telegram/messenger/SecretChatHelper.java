@@ -1139,6 +1139,12 @@ public class SecretChatHelper extends BaseController {
                     return newMessage;
                 } else if (serviceMessage.action instanceof TLRPC.TL_decryptedMessageActionFlushHistory) {
                     long did = DialogObject.makeEncryptedDialogId(chat.id);
+                    if (org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepAutoDeleteTimer(currentAccount, did)
+                            || org.telegram.ui.IBagram.IBagramHistoryPreferences.shouldKeepDeleted(currentAccount, did)) {
+                        getMessagesStorage().getStorageQueue().postRunnable(() ->
+                                getMessagesStorage().preserveRemoteClearedHistory(did, Integer.MAX_VALUE, true));
+                        return null;
+                    }
                     AndroidUtilities.runOnUIThread(() -> {
                         TLRPC.Dialog dialog = getMessagesController().dialogs_dict.get(did);
                         if (dialog != null) {

@@ -12333,6 +12333,12 @@ public class MessageObject {
                     mediaExists = FilePathDatabase.fileExists(file);
                 }
             }
+            if (!mediaExists && messageOwner.attachPath != null && messageOwner.attachPath.length() > 0) {
+                attachPathExists = FilePathDatabase.fileExists(new File(messageOwner.attachPath));
+                if (attachPathExists) {
+                    mediaExists = true;
+                }
+            }
         }
         if (!mediaExists && type == TYPE_GIF || type == TYPE_VIDEO || type == TYPE_FILE || type == TYPE_VOICE || type == TYPE_MUSIC || type == TYPE_ROUND_VIDEO) {
             if (messageOwner.attachPath != null && messageOwner.attachPath.length() > 0) {
