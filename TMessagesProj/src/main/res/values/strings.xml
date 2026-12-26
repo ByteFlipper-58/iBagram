@@ -11960,6 +11960,7 @@
     <string name="ClipsCommentHint">Comment</string>
     <string name="ClipsCommentsEmpty">No comments yet</string>
     <string name="ClipsCommentsDisabled">Comments are disabled for this channel</string>
+    <string name="ClipsCommentsLoadError">Failed to load comments. Tap to retry</string>
     <string name="ClipsWatchInChats">Watch in Chats</string>
     <string name="ClipsInteresting">Interesting</string>
     <string name="ClipsNotInterested">Not Interested</string>

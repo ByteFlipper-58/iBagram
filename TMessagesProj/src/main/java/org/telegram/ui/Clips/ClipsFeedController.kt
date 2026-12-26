@@ -51,6 +51,9 @@ class ClipsFeedController(
         var emptyDiscoveryRetries = 0
         var seedsInitialized = false
         var channelCursor = 0
+        var loadGeneration = 0
+        var waitTimeoutRunnable: Runnable? = null
+        var batchTimeoutRunnable: Runnable? = null
     }
 
     private val classGuid = ConnectionsManager.generateClassGuid()
@@ -150,6 +153,37 @@ class ClipsFeedController(
         }
     }
 
+    private fun cancelTabTimers(state: TabState) {
+        state.waitTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        state.waitTimeoutRunnable = null
+        state.batchTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        state.batchTimeoutRunnable = null
+    }
+
+    private fun scheduleWaitTimeout(tab: Int, state: TabState, generation: Int) {
+        state.waitTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        val r = Runnable {
+            state.waitTimeoutRunnable = null
+            if (destroyed || state.loadGeneration != generation) return@Runnable
+            if (tab == TAB_FOR_YOU) {
+                val wasWaiting = state.waitingForRecommendations || state.waitingForDialogs
+                state.waitingForRecommendations = false
+                state.waitingForDialogs = false
+                if (wasWaiting && state.loading) {
+                    fetchForYouFromDiscovery(state)
+                }
+            } else {
+                val wasWaiting = state.waitingForDialogs
+                state.waitingForDialogs = false
+                if (wasWaiting && state.loading) {
+                    fetchAddedFromChannels(state)
+                }
+            }
+        }
+        state.waitTimeoutRunnable = r
+        AndroidUtilities.runOnUIThread(r, WAIT_FALLBACK_TIMEOUT_MS)
+    }
+
     fun loadTab(tab: Int, refresh: Boolean) {
         val safe = safeTab(tab)
         if (destroyed) return
@@ -157,6 +191,8 @@ class ClipsFeedController(
         if (state.loading && !refresh) return
 
         if (refresh) {
+            cancelTabTimers(state)
+            state.loadGeneration++
             rng = Random(System.nanoTime())
             state.items.clear()
             state.seenKeys.clear()
@@ -191,7 +227,8 @@ class ClipsFeedController(
         val safe = safeTab(tab)
         val state = tabs[safe]
         if (destroyed || state.loading || state.endReached) return
-        if (currentIndex >= state.items.size - 4) {
+        val threshold = maxOf(6, preferences.preloadCount + 3)
+        if (currentIndex >= state.items.size - threshold) {
             loadTab(safe, false)
         }
     }
@@ -209,6 +246,7 @@ class ClipsFeedController(
             state.forYouFeedEmptyStreak < 2
 
         if (canQueryFeedApi) {
+            val generation = state.loadGeneration
             val isFirstCall = state.forYouFeedCalls == 0
             state.forYouFeedCalls++
             val req = TL_feed.TL_feed_getForYou().apply {
@@ -217,7 +255,7 @@ class ClipsFeedController(
             }
             val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
                 AndroidUtilities.runOnUIThread {
-                    if (destroyed) return@runOnUIThread
+                    if (destroyed || state.loadGeneration != generation) return@runOnUIThread
                     var added = 0
                     if (response is TL_feed.ForYouFeed) {
                         mc.putUsers(response.users, false)
@@ -291,7 +329,10 @@ class ClipsFeedController(
             fetchVideosFromChannels(TAB_FOR_YOU, state, batchChannels, FOR_YOU_PER_CHANNEL_LIMIT)
             return
         }
-        if (state.waitingForRecommendations) return
+        if (state.waitingForRecommendations || state.waitingForDialogs) {
+            scheduleWaitTimeout(TAB_FOR_YOU, state, state.loadGeneration)
+            return
+        }
         if (!state.triedGlobalSearch) {
             state.triedGlobalSearch = true
             fetchGlobalVideos(state)
@@ -361,6 +402,7 @@ class ClipsFeedController(
             }
         } else if (!mc.isLoadingDialogs(0) && !state.waitingForDialogs) {
             state.waitingForDialogs = true
+            scheduleWaitTimeout(TAB_FOR_YOU, state, state.loadGeneration)
             mc.loadDialogs(0, 0, 50, true)
         }
     }
@@ -477,6 +519,7 @@ class ClipsFeedController(
     }
 
     private fun fetchGlobalVideos(state: TabState) {
+        val generation = state.loadGeneration
         val mc = MessagesController.getInstance(currentAccount)
         val req = TLRPC.TL_messages_searchGlobal().apply {
             q = ""
@@ -487,7 +530,7 @@ class ClipsFeedController(
         }
         val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
             AndroidUtilities.runOnUIThread {
-                if (destroyed) return@runOnUIThread
+                if (destroyed || state.loadGeneration != generation) return@runOnUIThread
                 var added = 0
                 if (response is TLRPC.messages_Messages) {
                     mc.putUsers(response.users, false)
@@ -519,6 +562,7 @@ class ClipsFeedController(
         setLoading(TAB_ADDED, true)
         val mc = MessagesController.getInstance(currentAccount)
         if (addedFolderId < 0 && mc.newsFeedAllowed() && !state.triedFeedApi) {
+            val generation = state.loadGeneration
             state.triedFeedApi = true
             val req = TL_feed.TL_feed_getFeed().apply {
                 limit = ADDED_FEED_LIMIT
@@ -526,7 +570,7 @@ class ClipsFeedController(
             }
             val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
                 AndroidUtilities.runOnUIThread {
-                    if (destroyed) return@runOnUIThread
+                    if (destroyed || state.loadGeneration != generation) return@runOnUIThread
                     var added = 0
                     if (response is TL_feed.TL_feedMessages) {
                         mc.putUsers(response.users, false)
@@ -564,6 +608,7 @@ class ClipsFeedController(
             val mc = MessagesController.getInstance(currentAccount)
             if (!state.waitingForDialogs) {
                 state.waitingForDialogs = true
+                scheduleWaitTimeout(TAB_ADDED, state, state.loadGeneration)
                 mc.loadDialogs(0, 0, 50, true)
                 return
             }
@@ -619,20 +664,52 @@ class ClipsFeedController(
         return ids
     }
 
+    private fun isPermanentChannelError(error: TLRPC.TL_error?): Boolean {
+        val text = error?.text ?: return false
+        return text.contains("CHANNEL_INVALID", ignoreCase = true) ||
+            text.contains("CHANNEL_PRIVATE", ignoreCase = true) ||
+            text.contains("PEER_ID_INVALID", ignoreCase = true) ||
+            text.contains("CHAT_INVALID", ignoreCase = true) ||
+            text.contains("CHANNEL_PUBLIC_GROUP_NA", ignoreCase = true)
+    }
+
     private fun fetchVideosFromChannels(tab: Int, state: TabState, channelIds: ArrayList<Long>, limit: Int) {
         val mc = MessagesController.getInstance(currentAccount)
+        val generation = state.loadGeneration
         val total = channelIds.size
         var completed = 0
+        var batchFinished = false
+        var earlyEmitted = false
+        var alreadyAddedInBatch = 0
         val batch = ArrayList<ClipItem>()
         val fromForYou = tab == TAB_FOR_YOU
+
+        state.batchTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        val timeoutRunnable = Runnable {
+            state.batchTimeoutRunnable = null
+            if (destroyed || state.loadGeneration != generation || batchFinished) return@Runnable
+            batchFinished = true
+            finishChannelBatch(tab, state, batch, alreadyAddedInBatch)
+        }
+        state.batchTimeoutRunnable = timeoutRunnable
+        AndroidUtilities.runOnUIThread(timeoutRunnable, CHANNEL_BATCH_TIMEOUT_MS)
+
+        fun completeBatchIfReady() {
+            if (completed >= total && !batchFinished) {
+                batchFinished = true
+                state.batchTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+                state.batchTimeoutRunnable = null
+                finishChannelBatch(tab, state, batch, alreadyAddedInBatch)
+            }
+        }
 
         for (cid in channelIds) {
             val chat = mc.getChat(cid)
             val peer = chat?.let { MessagesController.getInputPeer(it) }
-            if (peer == null) {
+            if (peer == null || peer is TLRPC.TL_inputPeerEmpty) {
                 state.exhaustedChannels.add(cid)
                 completed++
-                if (completed == total) finishChannelBatch(tab, state, batch)
+                completeBatchIfReady()
                 continue
             }
             val requestOffsetId = if (fromForYou) {
@@ -652,9 +729,9 @@ class ClipsFeedController(
                 this.limit = limit
                 offset_id = requestOffsetId
             }
-            val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
+            val reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, error ->
                 AndroidUtilities.runOnUIThread {
-                    if (destroyed) return@runOnUIThread
+                    if (destroyed || state.loadGeneration != generation || batchFinished) return@runOnUIThread
                     if (response is TLRPC.messages_Messages) {
                         mc.putUsers(response.users, false)
                         mc.putChats(response.chats, false)
@@ -679,22 +756,42 @@ class ClipsFeedController(
                             state.channelOffsets[cid] = minId
                             if (fromForYou) preferences.updateChannelCursor(cid, minId)
                         }
-                    } else {
+                    } else if (isPermanentChannelError(error)) {
                         state.exhaustedChannels.add(cid)
                     }
                     completed++
-                    if (completed == total) finishChannelBatch(tab, state, batch)
+
+                    // Progressive early emit on initial empty load so playback starts as soon as the fastest channels reply
+                    if (!earlyEmitted && state.items.isEmpty() && batch.size >= EARLY_EMIT_MIN_CLIPS && completed < total) {
+                        earlyEmitted = true
+                        val earlySlice = ArrayList(batch)
+                        batch.clear()
+                        if (fromForYou) rankAndDiversifyForYou(state, earlySlice) else sortAddedBatch(earlySlice)
+                        val addedEarly = appendUnique(tab, state, earlySlice)
+                        if (addedEarly > 0) {
+                            alreadyAddedInBatch += addedEarly
+                            state.loaded = true
+                            notifyUpdated(tab, false)
+                        }
+                    }
+                    completeBatchIfReady()
                 }
             }
             ConnectionsManager.getInstance(currentAccount).bindRequestToGuid(reqId, classGuid)
         }
     }
 
-    private fun finishChannelBatch(tab: Int, state: TabState, batch: ArrayList<ClipItem>) {
+    private fun finishChannelBatch(
+        tab: Int,
+        state: TabState,
+        batch: ArrayList<ClipItem>,
+        alreadyAddedInBatch: Int = 0,
+    ) {
         if (tab == TAB_FOR_YOU) rankAndDiversifyForYou(state, batch) else sortAddedBatch(batch)
         val added = appendUnique(tab, state, batch)
+        val totalAdded = alreadyAddedInBatch + added
         state.loaded = true
-        if (added == 0) {
+        if (totalAdded == 0) {
             if (tab == TAB_FOR_YOU) {
                 if (state.emptyDiscoveryRetries < MAX_EMPTY_DISCOVERY_RETRIES) {
                     state.emptyDiscoveryRetries++
@@ -715,7 +812,9 @@ class ClipsFeedController(
             state.emptyDiscoveryRetries = 0
         }
         setLoading(tab, false)
-        notifyUpdated(tab, false)
+        if (added > 0 || alreadyAddedInBatch == 0) {
+            notifyUpdated(tab, false)
+        }
     }
 
     private fun addClipCandidate(
@@ -1068,6 +1167,8 @@ class ClipsFeedController(
                     enqueueRecChats(forYou, rec, preferences.getChannelAffinity(-dialogId) > 10f)
                     if (forYou.waitingForRecommendations) {
                         forYou.waitingForRecommendations = false
+                        forYou.waitTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+                        forYou.waitTimeoutRunnable = null
                         if (forYou.loading) fetchForYouFromDiscovery(forYou)
                     }
                 }
@@ -1076,11 +1177,15 @@ class ClipsFeedController(
                 val added = tabs[TAB_ADDED]
                 if (added.waitingForDialogs) {
                     added.waitingForDialogs = false
+                    added.waitTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+                    added.waitTimeoutRunnable = null
                     if (added.loading) fetchAddedFromChannels(added)
                 }
                 val forYou = tabs[TAB_FOR_YOU]
                 if (forYou.waitingForDialogs) {
                     forYou.waitingForDialogs = false
+                    forYou.waitTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+                    forYou.waitTimeoutRunnable = null
                     forYou.seedsInitialized = false
                     if (forYou.loading) fetchForYouFromDiscovery(forYou)
                 }
@@ -1091,6 +1196,9 @@ class ClipsFeedController(
     fun destroy() {
         if (destroyed) return
         destroyed = true
+        for (state in tabs) {
+            cancelTabTimers(state)
+        }
         preferences.flushPendingWrites()
         listeners.clear()
         ClipsPreferences.removeChangeListener(this)
@@ -1115,5 +1223,8 @@ class ClipsFeedController(
         private const val FOR_YOU_PER_CHANNEL_LIMIT = 14
         private const val ADDED_PER_CHANNEL_LIMIT = 10
         private const val MIN_CHANNEL_SPACING = 3
+        private const val WAIT_FALLBACK_TIMEOUT_MS = 2_500L
+        private const val CHANNEL_BATCH_TIMEOUT_MS = 7_500L
+        private const val EARLY_EMIT_MIN_CLIPS = 3
     }
 }

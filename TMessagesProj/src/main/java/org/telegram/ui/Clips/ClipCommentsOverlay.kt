@@ -2,12 +2,16 @@ package org.telegram.ui.Clips
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -57,14 +61,29 @@ class ClipCommentsOverlay(
     }
 
     private data class CommentRow(
+        val id: Int,
         val sender: TLObject?,
         val name: String,
         val text: CharSequence,
+        val isMediaPlaceholder: Boolean = false,
+    )
+
+    private data class CachedThread(
+        val discussionRootMsgObject: MessageObject?,
+        val discussionDialogId: Long,
+        val discussionInputPeer: TLRPC.InputPeer?,
+        val discussionRootMsgId: Int,
+        val disabled: Boolean,
+        val rows: List<CommentRow>,
+        val oldestMsgId: Int,
+        val hasMoreOlder: Boolean,
+        val cachedAtMs: Long,
     )
 
     private val scrimView: View
     private val bottomSheetContainer: LinearLayout
     private val commentsList: RecyclerView
+    private val layoutManager: LinearLayoutManager
     private val adapter = CommentsAdapter()
     private val emptyView: TextView
     private val loadingView: RadialProgressView
@@ -74,14 +93,29 @@ class ClipCommentsOverlay(
     private var inputGlassDrawable: BlurredBackgroundDrawable? = null
 
     private val rows = ArrayList<CommentRow>()
+    private val seenRowIds = HashSet<Int>()
+    private val threadCache = object : LinkedHashMap<String, CachedThread>(MAX_CACHE_ENTRIES + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedThread>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
     private var currentItem: ClipItem? = null
     private var discussionRootMsgObject: MessageObject? = null
     private var discussionDialogId = 0L
+    private var discussionInputPeer: TLRPC.InputPeer? = null
+    private var discussionRootMsgId = 0
+    private var oldestMsgId = 0
+    private var hasMoreOlder = false
+    private var loadingOlder = false
     var isShowing = false
         private set
     private var commentsDisabled = false
+    private var canRetryLoad = false
     private var requestGuid = 0
     private var activeRequestId = -1
+    private var olderRequestId = -1
+    private var pendingRetryRunnable: Runnable? = null
+    private var pendingTimeoutRunnable: Runnable? = null
     private var dragStartY = 0f
     private var draggingToDismiss = false
 
@@ -121,6 +155,9 @@ class ClipCommentsOverlay(
             }
         }
 
+        layoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false).apply {
+            stackFromEnd = true
+        }
         commentsList = object : RecyclerView(context) {
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
                 parent?.requestDisallowInterceptTouchEvent(true)
@@ -128,7 +165,7 @@ class ClipCommentsOverlay(
                 return super.dispatchTouchEvent(ev)
             }
         }.apply {
-            layoutManager = LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false).apply { stackFromEnd = true }
+            this.layoutManager = this@ClipCommentsOverlay.layoutManager
             itemAnimator = DefaultItemAnimator().apply { addDuration = 220L }
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(76))
@@ -136,6 +173,16 @@ class ClipCommentsOverlay(
             setPadding(0, dp(32), 0, dp(8))
             overScrollMode = OVER_SCROLL_NEVER
             adapter = this@ClipCommentsOverlay.adapter
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    if (dy < 0 && hasMoreOlder && !loadingOlder && rows.isNotEmpty()) {
+                        val firstVisible = this@ClipCommentsOverlay.layoutManager.findFirstVisibleItemPosition()
+                        if (firstVisible in 0..4) {
+                            loadOlderReplies(requestGuid)
+                        }
+                    }
+                }
+            })
         }
         listHost.addView(commentsList, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM))
 
@@ -151,8 +198,17 @@ class ClipCommentsOverlay(
             setTextColor(0xB3FFFFFF.toInt())
             gravity = Gravity.CENTER
             visibility = GONE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener {
+                val item = currentItem ?: return@setOnClickListener
+                if (!canRetryLoad) return@setOnClickListener
+                canRetryLoad = false
+                emptyView.visibility = GONE
+                loadingView.visibility = VISIBLE
+                loadDiscussionMessage(item, requestGuid, attempt = 0)
+            }
         }
-        listHost.addView(emptyView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM, 12f, 0f, 12f, 22f))
+        listHost.addView(emptyView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT.toFloat(), Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM, 12f, 0f, 12f, 18f))
         bottomSheetContainer.addView(listHost, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0f, 0f, 0f, 8f))
 
         val inputRow = object : LinearLayout(context) {
@@ -270,18 +326,38 @@ class ClipCommentsOverlay(
         }
     }
 
-    fun showForClip(item: ClipItem) {
+    private fun cancelPendingRequests() {
+        val cm = ConnectionsManager.getInstance(currentAccount)
         if (activeRequestId != -1) {
-            ConnectionsManager.getInstance(currentAccount).cancelRequest(activeRequestId, false)
+            cm.cancelRequest(activeRequestId, false)
             activeRequestId = -1
         }
+        if (olderRequestId != -1) {
+            cm.cancelRequest(olderRequestId, false)
+            olderRequestId = -1
+        }
+        pendingRetryRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        pendingRetryRunnable = null
+        pendingTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        pendingTimeoutRunnable = null
+    }
+
+    fun showForClip(item: ClipItem) {
+        cancelPendingRequests()
         requestGuid++
         currentItem = item
         discussionRootMsgObject = null
         discussionDialogId = 0L
+        discussionInputPeer = null
+        discussionRootMsgId = 0
+        oldestMsgId = 0
+        hasMoreOlder = false
+        loadingOlder = false
         commentsDisabled = false
+        canRetryLoad = false
         draggingToDismiss = false
         rows.clear()
+        seenRowIds.clear()
         adapter.notifyDataSetChanged()
         editText.setText("")
         updateSendButtonState()
@@ -295,14 +371,31 @@ class ClipCommentsOverlay(
         animate().alpha(1f).setDuration(220).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).start()
         bottomSheetContainer.animate().translationY(0f).setDuration(260).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).start()
 
-        if (!item.hasCommentsEnabled) {
-            commentsDisabled = true
-            loadingView.visibility = GONE
-            emptyView.text = LocaleController.getString(R.string.ClipsCommentsDisabled)
-            emptyView.visibility = VISIBLE
-            inputPill.alpha = 0.5f
-            sendButton.alpha = 0.3f
-            editText.isEnabled = false
+        // Check in-memory cache first for instant reopening
+        val cached = threadCache[item.uniqueKey]
+        val now = SystemClock.elapsedRealtime()
+        if (cached != null) {
+            val ttl = if (cached.disabled) CACHE_DISABLED_TTL_MS else CACHE_TTL_MS
+            if (now - cached.cachedAtMs <= ttl) {
+                if (cached.disabled) {
+                    showDisabled(requestGuid)
+                } else {
+                    applyLoadedThread(cached)
+                }
+                return
+            } else {
+                threadCache.remove(item.uniqueKey)
+            }
+        }
+
+        // Only short-circuit to "disabled" when both message replies and cached ChatFull confirm no linked discussion group.
+        // Discovery/ForYou messages often omit `replies` even when comments ARE enabled on the channel.
+        val mc = MessagesController.getInstance(currentAccount)
+        val replies = item.messageObject.messageOwner?.replies
+        val chatFull = mc.getChatFull(item.channelId)
+        if (replies != null && !replies.comments && chatFull != null && chatFull.linked_chat_id == 0L) {
+            cacheDisabled(item)
+            showDisabled(requestGuid)
             return
         }
 
@@ -310,17 +403,14 @@ class ClipCommentsOverlay(
         editText.isEnabled = true
         emptyView.visibility = GONE
         loadingView.visibility = VISIBLE
-        loadDiscussionMessage(item, requestGuid)
+        loadDiscussionMessage(item, requestGuid, attempt = 0)
     }
 
     fun dismiss() {
         if (!isShowing) return
         isShowing = false
         requestGuid++
-        if (activeRequestId != -1) {
-            ConnectionsManager.getInstance(currentAccount).cancelRequest(activeRequestId, false)
-            activeRequestId = -1
-        }
+        cancelPendingRequests()
         AndroidUtilities.hideKeyboard(editText)
         animate().cancel()
         bottomSheetContainer.animate().cancel()
@@ -329,6 +419,12 @@ class ClipCommentsOverlay(
         }.start()
         bottomSheetContainer.animate().translationY(dp(48f).toFloat()).setDuration(180).start()
         delegate.onDismissed()
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        requestGuid++
+        cancelPendingRequests()
     }
 
     private fun updateSendButtonState() {
@@ -345,101 +441,436 @@ class ClipCommentsOverlay(
             .start()
     }
 
-    private fun loadDiscussionMessage(item: ClipItem, guid: Int) {
+    private fun resolveChannelInputPeer(item: ClipItem): TLRPC.InputPeer? {
         val mc = MessagesController.getInstance(currentAccount)
-        val peer = mc.getInputPeer(item.dialogId)
+        val cachedChat = mc.getChat(item.channelId)
+        val itemChat = item.chat
+        val bestChat = when {
+            cachedChat != null && !cachedChat.min && cachedChat.access_hash != 0L -> cachedChat
+            itemChat != null && !itemChat.min && itemChat.access_hash != 0L -> itemChat
+            cachedChat != null && cachedChat.access_hash != 0L -> cachedChat
+            itemChat != null && itemChat.access_hash != 0L -> itemChat
+            else -> cachedChat ?: itemChat
+        }
+        if (bestChat != null) {
+            mc.putChat(bestChat, false)
+            val peer = MessagesController.getInputPeer(bestChat)
+            if (peer != null && peer !is TLRPC.TL_inputPeerEmpty) return peer
+        }
+        val fallback = mc.getInputPeer(item.dialogId)
+        return if (fallback != null && fallback !is TLRPC.TL_inputPeerEmpty) fallback else null
+    }
+
+    private fun resolveDiscussionInputPeer(
+        targetDialogId: Long,
+        threadMsg: TLRPC.Message,
+        responseChats: ArrayList<TLRPC.Chat>?,
+    ): TLRPC.InputPeer? {
+        val mc = MessagesController.getInstance(currentAccount)
+        val chatId = if (targetDialogId < 0L) -targetDialogId else 0L
+        if (chatId != 0L && responseChats != null) {
+            val fromResp = responseChats.firstOrNull { it != null && it.id == chatId && it.access_hash != 0L }
+                ?: responseChats.firstOrNull { it != null && it.id == chatId }
+            if (fromResp != null) {
+                val peer = MessagesController.getInputPeer(fromResp)
+                if (peer != null && peer !is TLRPC.TL_inputPeerEmpty) return peer
+            }
+        }
+        if (chatId != 0L) {
+            val cached = mc.getChat(chatId)
+            if (cached != null) {
+                val peer = MessagesController.getInputPeer(cached)
+                if (peer != null && peer !is TLRPC.TL_inputPeerEmpty) return peer
+            }
+        }
+        val fromPeerId = threadMsg.peer_id?.let { mc.getInputPeer(it) }
+        if (fromPeerId != null && fromPeerId !is TLRPC.TL_inputPeerEmpty) return fromPeerId
+        val fallback = mc.getInputPeer(targetDialogId)
+        return if (fallback != null && fallback !is TLRPC.TL_inputPeerEmpty) fallback else null
+    }
+
+    private fun isPermanentCommentsDisabledError(error: TLRPC.TL_error?): Boolean {
+        val text = error?.text ?: return false
+        return text.contains("MSG_ID_INVALID", ignoreCase = true) ||
+            text.contains("CHANNEL_INVALID", ignoreCase = true) ||
+            text.contains("PEER_ID_INVALID", ignoreCase = true) ||
+            text.contains("CHAT_INVALID", ignoreCase = true) ||
+            text.contains("CHANNEL_PRIVATE", ignoreCase = true) ||
+            text.contains("BROADCAST_REQUIRED", ignoreCase = true)
+    }
+
+    private fun scheduleRequestTimeout(guid: Int, onTimeout: () -> Unit) {
+        pendingTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        val r = Runnable {
+            pendingTimeoutRunnable = null
+            if (guid != requestGuid || !isShowing) return@Runnable
+            if (activeRequestId != -1) {
+                ConnectionsManager.getInstance(currentAccount).cancelRequest(activeRequestId, false)
+                activeRequestId = -1
+            }
+            onTimeout()
+        }
+        pendingTimeoutRunnable = r
+        AndroidUtilities.runOnUIThread(r, REQUEST_TIMEOUT_MS)
+    }
+
+    private fun clearRequestTimeout() {
+        pendingTimeoutRunnable?.let { AndroidUtilities.cancelRunOnUIThread(it) }
+        pendingTimeoutRunnable = null
+    }
+
+    private fun loadDiscussionMessage(item: ClipItem, guid: Int, attempt: Int) {
+        val mc = MessagesController.getInstance(currentAccount)
+        val peer = resolveChannelInputPeer(item)
         if (peer == null) {
-            showEmptyOrDisabled(true, guid)
+            showDisabled(guid)
             return
         }
         val req = TLRPC.TL_messages_getDiscussionMessage().apply {
             this.peer = peer
             msg_id = item.messageId
         }
-        activeRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
+        scheduleRequestTimeout(guid) {
+            handleDiscussionError(item, null, guid, attempt)
+        }
+        activeRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, error ->
             AndroidUtilities.runOnUIThread {
                 if (guid != requestGuid || !isShowing) return@runOnUIThread
+                clearRequestTimeout()
                 activeRequestId = -1
                 if (response is TLRPC.TL_messages_discussionMessage) {
                     mc.putUsers(response.users, false)
                     mc.putChats(response.chats, false)
-                    val threadMsg = response.messages?.firstOrNull()
+                    val threadMsg = response.messages?.firstOrNull { it != null && it !is TLRPC.TL_messageEmpty }
                     if (threadMsg != null) {
-                        discussionRootMsgObject = MessageObject(currentAccount, threadMsg, false, true)
-                        discussionDialogId = MessageObject.getDialogId(threadMsg)
+                        val rootObj = MessageObject(currentAccount, threadMsg, false, true)
+                        val targetDialogId = MessageObject.getDialogId(threadMsg)
+                        val targetPeer = resolveDiscussionInputPeer(targetDialogId, threadMsg, response.chats)
+                        discussionRootMsgObject = rootObj
+                        discussionDialogId = targetDialogId
+                        discussionInputPeer = targetPeer
+                        discussionRootMsgId = threadMsg.id
                         updateSendButtonState()
-                        loadReplies(discussionDialogId, threadMsg.id, guid)
+                        if (targetPeer != null) {
+                            loadReplies(item, targetPeer, threadMsg.id, guid, attempt = 0)
+                        } else {
+                            showLoadError(guid)
+                        }
                         return@runOnUIThread
                     }
+                    cacheDisabled(item)
+                    showDisabled(guid)
+                    return@runOnUIThread
                 }
-                showEmptyOrDisabled(true, guid)
+                handleDiscussionError(item, error, guid, attempt)
             }
         }
     }
 
-    private fun loadReplies(targetDialogId: Long, rootMsgId: Int, guid: Int) {
-        val mc = MessagesController.getInstance(currentAccount)
-        val peer = mc.getInputPeer(targetDialogId)
-        if (peer == null) {
-            showEmptyOrDisabled(false, guid)
+    private fun handleDiscussionError(item: ClipItem, error: TLRPC.TL_error?, guid: Int, attempt: Int) {
+        if (guid != requestGuid || !isShowing) return
+        if (isPermanentCommentsDisabledError(error)) {
+            cacheDisabled(item)
+            showDisabled(guid)
             return
         }
-        val req = TLRPC.TL_messages_getReplies().apply {
-            this.peer = peer
-            msg_id = rootMsgId
-            limit = 30
+        if (attempt < MAX_RETRY_ATTEMPTS) {
+            val retry = Runnable {
+                pendingRetryRunnable = null
+                if (guid != requestGuid || !isShowing) return@Runnable
+                loadDiscussionMessage(item, guid, attempt + 1)
+            }
+            pendingRetryRunnable = retry
+            AndroidUtilities.runOnUIThread(retry, RETRY_DELAY_MS)
+        } else {
+            showLoadError(guid)
         }
-        activeRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
+    }
+
+    private fun loadReplies(
+        item: ClipItem,
+        targetPeer: TLRPC.InputPeer,
+        rootMsgId: Int,
+        guid: Int,
+        attempt: Int,
+    ) {
+        val mc = MessagesController.getInstance(currentAccount)
+        val req = TLRPC.TL_messages_getReplies().apply {
+            this.peer = targetPeer
+            msg_id = rootMsgId
+            limit = REPLIES_PAGE_LIMIT
+        }
+        scheduleRequestTimeout(guid) {
+            handleRepliesError(item, targetPeer, rootMsgId, null, guid, attempt)
+        }
+        activeRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, error ->
             AndroidUtilities.runOnUIThread {
                 if (guid != requestGuid || !isShowing) return@runOnUIThread
+                clearRequestTimeout()
                 activeRequestId = -1
-                loadingView.visibility = GONE
-                rows.clear()
                 if (response is TLRPC.messages_Messages) {
                     mc.putUsers(response.users, false)
                     mc.putChats(response.chats, false)
-                    for (m in response.messages.reversed()) {
-                        if (m == null || m is TLRPC.TL_messageService || TextUtils.isEmpty(m.message)) continue
-                        var fromDid = MessageObject.getFromChatId(m)
-                        if (fromDid == 0L && m.from_id != null) fromDid = DialogObject.getPeerDialogId(m.from_id)
-                        var sender: TLObject? = null
-                        var name = ""
-                        if (fromDid > 0L) {
-                            val u = mc.getUser(fromDid)
-                            sender = u
-                            name = u?.let { UserObject.getFirstName(it) }.orEmpty()
-                        } else if (fromDid < 0L) {
-                            val c = mc.getChat(-fromDid)
-                            sender = c
-                            name = c?.title.orEmpty()
+                    loadingView.visibility = GONE
+                    rows.clear()
+                    seenRowIds.clear()
+
+                    val parsed = parseReplyMessages(response)
+                    for (row in parsed) {
+                        if (seenRowIds.add(row.id)) {
+                            rows.add(row)
                         }
-                        if (name.isEmpty()) name = LocaleController.getString(R.string.HiddenName)
-                        rows.add(CommentRow(sender, name, m.message))
                     }
+                    oldestMsgId = response.messages
+                        ?.filterNotNull()
+                        ?.filter { it.id > 0 }
+                        ?.minOfOrNull { it.id } ?: 0
+                    hasMoreOlder = (response.messages?.size ?: 0) >= REPLIES_PAGE_LIMIT && oldestMsgId > 0
+                    saveCurrentThreadToCache(item)
+
+                    adapter.notifyDataSetChanged()
+                    if (rows.isEmpty()) {
+                        canRetryLoad = false
+                        emptyView.text = LocaleController.getString(R.string.ClipsCommentsEmpty)
+                        emptyView.visibility = VISIBLE
+                    } else {
+                        canRetryLoad = false
+                        emptyView.visibility = GONE
+                        commentsList.scrollToPosition(rows.size - 1)
+                    }
+                    return@runOnUIThread
                 }
-                adapter.notifyDataSetChanged()
-                if (rows.isEmpty()) {
-                    emptyView.text = LocaleController.getString(R.string.ClipsCommentsEmpty)
-                    emptyView.visibility = VISIBLE
+                handleRepliesError(item, targetPeer, rootMsgId, error, guid, attempt)
+            }
+        }
+    }
+
+    private fun handleRepliesError(
+        item: ClipItem,
+        targetPeer: TLRPC.InputPeer,
+        rootMsgId: Int,
+        error: TLRPC.TL_error?,
+        guid: Int,
+        attempt: Int,
+    ) {
+        if (guid != requestGuid || !isShowing) return
+        if (isPermanentCommentsDisabledError(error)) {
+            cacheDisabled(item)
+            showDisabled(guid)
+            return
+        }
+        if (attempt < MAX_RETRY_ATTEMPTS) {
+            val retry = Runnable {
+                pendingRetryRunnable = null
+                if (guid != requestGuid || !isShowing) return@Runnable
+                loadReplies(item, targetPeer, rootMsgId, guid, attempt + 1)
+            }
+            pendingRetryRunnable = retry
+            AndroidUtilities.runOnUIThread(retry, RETRY_DELAY_MS)
+        } else {
+            showLoadError(guid)
+        }
+    }
+
+    private fun loadOlderReplies(guid: Int) {
+        val peer = discussionInputPeer ?: return
+        val item = currentItem ?: return
+        if (loadingOlder || !hasMoreOlder || oldestMsgId <= 0 || discussionRootMsgId <= 0) return
+        loadingOlder = true
+        val mc = MessagesController.getInstance(currentAccount)
+        val req = TLRPC.TL_messages_getReplies().apply {
+            this.peer = peer
+            msg_id = discussionRootMsgId
+            offset_id = oldestMsgId
+            limit = REPLIES_PAGE_LIMIT
+        }
+        olderRequestId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
+            AndroidUtilities.runOnUIThread {
+                if (guid != requestGuid || !isShowing) return@runOnUIThread
+                olderRequestId = -1
+                loadingOlder = false
+                if (response !is TLRPC.messages_Messages) return@runOnUIThread
+                mc.putUsers(response.users, false)
+                mc.putChats(response.chats, false)
+
+                val minReturnedId = response.messages
+                    ?.filterNotNull()
+                    ?.filter { it.id > 0 }
+                    ?.minOfOrNull { it.id } ?: 0
+                if (minReturnedId <= 0 || minReturnedId >= oldestMsgId) {
+                    hasMoreOlder = false
                 } else {
-                    emptyView.visibility = GONE
-                    commentsList.scrollToPosition(rows.size - 1)
+                    oldestMsgId = minReturnedId
+                    hasMoreOlder = (response.messages?.size ?: 0) >= REPLIES_PAGE_LIMIT
+                }
+
+                val olderRows = parseReplyMessages(response).filter { seenRowIds.add(it.id) }
+                if (olderRows.isNotEmpty()) {
+                    rows.addAll(0, olderRows)
+                    adapter.notifyItemRangeInserted(0, olderRows.size)
+                    saveCurrentThreadToCache(item)
                 }
             }
         }
     }
 
-    private fun showEmptyOrDisabled(disabled: Boolean, guid: Int) {
+    private fun parseReplyMessages(response: TLRPC.messages_Messages): ArrayList<CommentRow> {
+        val mc = MessagesController.getInstance(currentAccount)
+        val usersById = HashMap<Long, TLRPC.User>(response.users?.size ?: 0)
+        response.users?.forEach { u -> if (u != null) usersById[u.id] = u }
+        val chatsById = HashMap<Long, TLRPC.Chat>(response.chats?.size ?: 0)
+        response.chats?.forEach { c -> if (c != null) chatsById[c.id] = c }
+
+        val result = ArrayList<CommentRow>()
+        val messages = response.messages ?: return result
+        for (i in messages.size - 1 downTo 0) {
+            val m = messages[i] ?: continue
+            if (m is TLRPC.TL_messageEmpty || m is TLRPC.TL_messageService) continue
+            val formatted = formatCommentBody(m) ?: continue
+
+            var fromDid = MessageObject.getFromChatId(m)
+            if (fromDid == 0L && m.from_id != null) fromDid = DialogObject.getPeerDialogId(m.from_id)
+            var sender: TLObject? = null
+            var name = ""
+            if (fromDid > 0L) {
+                val u = usersById[fromDid] ?: mc.getUser(fromDid)
+                sender = u
+                name = u?.let { UserObject.getFirstName(it) }.orEmpty()
+            } else if (fromDid < 0L) {
+                val c = chatsById[-fromDid] ?: mc.getChat(-fromDid)
+                sender = c
+                name = c?.title.orEmpty()
+            }
+            if (name.isEmpty() && !TextUtils.isEmpty(m.post_author)) {
+                name = m.post_author
+            }
+            if (name.isEmpty()) {
+                name = LocaleController.getString(R.string.HiddenName)
+            }
+            result.add(CommentRow(m.id, sender, name, formatted.first, formatted.second))
+        }
+        return result
+    }
+
+    private fun formatCommentBody(m: TLRPC.Message): Pair<CharSequence, Boolean>? {
+        val caption = m.message?.trim().orEmpty()
+        if (caption.isNotEmpty()) {
+            return caption to false
+        }
+        val media = m.media ?: return null
+        val label: String? = when (media) {
+            is TLRPC.TL_messageMediaPhoto -> LocaleController.getString(R.string.AttachPhoto)
+            is TLRPC.TL_messageMediaDocument -> {
+                val doc = media.document
+                when {
+                    doc == null -> LocaleController.getString(R.string.AttachDocument)
+                    MessageObject.isStickerDocument(doc) || MessageObject.isAnimatedStickerDocument(doc, true) -> {
+                        val altEmoji = doc.attributes
+                            ?.filterIsInstance<TLRPC.TL_documentAttributeSticker>()
+                            ?.firstOrNull()
+                            ?.alt
+                            ?.trim()
+                            .orEmpty()
+                        val stickerLabel = LocaleController.getString(R.string.AttachSticker)
+                        if (altEmoji.isNotEmpty()) "$altEmoji $stickerLabel" else stickerLabel
+                    }
+                    MessageObject.isGifDocument(doc) -> LocaleController.getString(R.string.AttachGif)
+                    MessageObject.isRoundVideoDocument(doc) -> LocaleController.getString(R.string.AttachRound)
+                    MessageObject.isVoiceDocument(doc) -> LocaleController.getString(R.string.AttachAudio)
+                    MessageObject.isVideoDocument(doc) -> LocaleController.getString(R.string.AttachVideo)
+                    else -> LocaleController.getString(R.string.AttachDocument)
+                }
+            }
+            is TLRPC.TL_messageMediaPoll -> {
+                val q = media.poll?.question?.text?.trim().orEmpty()
+                if (q.isNotEmpty()) "${LocaleController.getString(R.string.Poll)}: $q"
+                else LocaleController.getString(R.string.Poll)
+            }
+            is TLRPC.TL_messageMediaGeo,
+            is TLRPC.TL_messageMediaVenue,
+            is TLRPC.TL_messageMediaGeoLive -> LocaleController.getString(R.string.AttachLocation)
+            is TLRPC.TL_messageMediaContact -> LocaleController.getString(R.string.AttachContact)
+            else -> null
+        }
+        return if (!label.isNullOrEmpty()) label to true else null
+    }
+
+    private fun applyLoadedThread(cached: CachedThread) {
+        commentsDisabled = false
+        canRetryLoad = false
+        discussionRootMsgObject = cached.discussionRootMsgObject
+        discussionDialogId = cached.discussionDialogId
+        discussionInputPeer = cached.discussionInputPeer
+        discussionRootMsgId = cached.discussionRootMsgId
+        oldestMsgId = cached.oldestMsgId
+        hasMoreOlder = cached.hasMoreOlder
+        inputPill.alpha = 1f
+        editText.isEnabled = true
+        loadingView.visibility = GONE
+        rows.clear()
+        seenRowIds.clear()
+        for (row in cached.rows) {
+            if (seenRowIds.add(row.id)) rows.add(row)
+        }
+        adapter.notifyDataSetChanged()
+        if (rows.isEmpty()) {
+            emptyView.text = LocaleController.getString(R.string.ClipsCommentsEmpty)
+            emptyView.visibility = VISIBLE
+        } else {
+            emptyView.visibility = GONE
+            commentsList.scrollToPosition(rows.size - 1)
+        }
+        updateSendButtonState()
+    }
+
+    private fun saveCurrentThreadToCache(item: ClipItem) {
+        threadCache[item.uniqueKey] = CachedThread(
+            discussionRootMsgObject = discussionRootMsgObject,
+            discussionDialogId = discussionDialogId,
+            discussionInputPeer = discussionInputPeer,
+            discussionRootMsgId = discussionRootMsgId,
+            disabled = false,
+            rows = ArrayList(rows),
+            oldestMsgId = oldestMsgId,
+            hasMoreOlder = hasMoreOlder,
+            cachedAtMs = SystemClock.elapsedRealtime(),
+        )
+    }
+
+    private fun cacheDisabled(item: ClipItem) {
+        threadCache[item.uniqueKey] = CachedThread(
+            discussionRootMsgObject = null,
+            discussionDialogId = 0L,
+            discussionInputPeer = null,
+            discussionRootMsgId = 0,
+            disabled = true,
+            rows = emptyList(),
+            oldestMsgId = 0,
+            hasMoreOlder = false,
+            cachedAtMs = SystemClock.elapsedRealtime(),
+        )
+    }
+
+    private fun showDisabled(guid: Int) {
         if (guid != requestGuid) return
         loadingView.visibility = GONE
-        commentsDisabled = disabled
-        emptyView.text = LocaleController.getString(if (disabled) R.string.ClipsCommentsDisabled else R.string.ClipsCommentsEmpty)
+        commentsDisabled = true
+        canRetryLoad = false
+        emptyView.text = LocaleController.getString(R.string.ClipsCommentsDisabled)
         emptyView.visibility = VISIBLE
-        if (disabled) {
-            inputPill.alpha = 0.5f
-            sendButton.alpha = 0.3f
-            editText.isEnabled = false
-        }
+        inputPill.alpha = 0.5f
+        sendButton.alpha = 0.3f
+        editText.isEnabled = false
+        updateSendButtonState()
+    }
+
+    private fun showLoadError(guid: Int) {
+        if (guid != requestGuid) return
+        loadingView.visibility = GONE
+        commentsDisabled = false
+        canRetryLoad = true
+        emptyView.text = LocaleController.getString(R.string.ClipsCommentsLoadError)
+        emptyView.visibility = VISIBLE
         updateSendButtonState()
     }
 
@@ -458,11 +889,15 @@ class ClipCommentsOverlay(
 
         val me = UserConfig.getInstance(currentAccount).currentUser
         val myName = me?.let { UserObject.getFirstName(it) }.orEmpty()
-        rows.add(CommentRow(me, myName, text))
+        val localId = -(rows.size + 1)
+        val row = CommentRow(localId, me, myName, text, isMediaPlaceholder = false)
+        seenRowIds.add(localId)
+        rows.add(row)
         emptyView.visibility = GONE
         adapter.notifyItemInserted(rows.size - 1)
         commentsList.smoothScrollToPosition(rows.size - 1)
         editText.setText("")
+        saveCurrentThreadToCache(item)
         item.incrementLocalCommentsCount()
         delegate.onCommentSent(item)
     }
@@ -513,7 +948,12 @@ class ClipCommentsOverlay(
                 sb.setSpan(TypefaceSpan(AndroidUtilities.bold(), 0, Color.WHITE), 0, item.name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.append(" ")
             }
+            val bodyStart = sb.length
             sb.append(item.text)
+            if (item.isMediaPlaceholder) {
+                sb.setSpan(ForegroundColorSpan(0xB3FFFFFF.toInt()), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.ITALIC), bodyStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
             holder.textView.text = Emoji.replaceEmoji(sb, holder.textView.paint.fontMetricsInt, false)
         }
 
@@ -524,5 +964,15 @@ class ClipCommentsOverlay(
             val avatar: BackupImageView,
             val textView: TextView,
         ) : RecyclerView.ViewHolder(itemView)
+    }
+
+    companion object {
+        private const val REPLIES_PAGE_LIMIT = 40
+        private const val MAX_CACHE_ENTRIES = 24
+        private const val CACHE_TTL_MS = 60_000L
+        private const val CACHE_DISABLED_TTL_MS = 15_000L
+        private const val RETRY_DELAY_MS = 900L
+        private const val REQUEST_TIMEOUT_MS = 10_000L
+        private const val MAX_RETRY_ATTEMPTS = 1
     }
 }

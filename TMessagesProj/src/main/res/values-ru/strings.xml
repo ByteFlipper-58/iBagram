@@ -272,6 +272,7 @@
     <string name="ClipsCommentHint">Комментарий</string>
     <string name="ClipsCommentsEmpty">Комментариев пока нет</string>
     <string name="ClipsCommentsDisabled">Комментарии в этом канале отключены</string>
+    <string name="ClipsCommentsLoadError">Не удалось загрузить комментарии. Нажмите, чтобы повторить</string>
     <string name="ClipsWatchInChats">Смотреть в чатах</string>
     <string name="ClipsInteresting">Интересно</string>
     <string name="ClipsNotInterested">Не интересно</string>

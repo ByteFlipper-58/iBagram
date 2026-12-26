@@ -25,6 +25,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.ItemTouchHelper
+import androidx.recyclerview.widget.RecyclerView
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.AndroidUtilities.dp
 import org.telegram.messenger.AndroidUtilities.dpf2
@@ -32,6 +34,7 @@ import org.telegram.messenger.LocaleController
 import org.telegram.messenger.LocaleController.getString
 import org.telegram.messenger.R
 import org.telegram.ui.ActionBar.Theme
+import org.telegram.ui.ActionBar.ThemeBind
 import org.telegram.ui.Clips.IBagramSettingsActivity
 import org.telegram.ui.Components.BulletinFactory
 import org.telegram.ui.Components.IconBackgroundColors
@@ -52,7 +55,7 @@ import java.util.EnumMap
  * Telegram-native settings screen for customizing iBagram's bottom navigation bar:
  * - Interactive live preview card of the liquid-glass dock (reflects tab order, count, and label visibility).
  * - Toggle to hide tab labels for a compact, horizontally compressed dock.
- * - Drag-and-drop reordering of active tabs (2..5) with SettingsActivity-style gradient squircle icons.
+ * - Drag-and-drop reordering of active tabs (2..5) clamped strictly within the active tabs card.
  * - Adding and removing tabs from all 8 destinations (News, Chats, Clips, Contacts, Calls, Saved Messages, Settings, Profile).
  */
 class IBagramNavBarSettingsActivity : UniversalFragment() {
@@ -61,6 +64,7 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
     private var showLabels = true
     private var reorderSectionId = -1
     private var previewView: NavBarPreviewView? = null
+    private var isDraggingActiveTab = false
 
     override fun useSimpleActionBar(): Boolean = true
 
@@ -76,9 +80,10 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
             update(activeTabs, showLabels)
         }
         fragmentView = super.createView(context)
+        ThemeBind.backgroundColor(contentView, Theme.key_windowBackgroundGray)
         listView.setSections()
-        listView.setSectionsDrawBackground(true)
-        listView.listenReorder { id, reorderedItems ->
+        listView.addItemDecoration(ActiveSectionDragBackdropDecoration())
+        listView.adapter.listenReorder { id, reorderedItems ->
             if (id != reorderSectionId) return@listenReorder
             val newOrder = ArrayList<NavTab>(reorderedItems.size)
             for (uItem in reorderedItems) {
@@ -92,6 +97,9 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
                 listView?.adapter?.update(true)
             }
         }
+        val boundedHelper = ItemTouchHelper(BoundedNavReorderCallback())
+        boundedHelper.attachToRecyclerView(listView)
+        listView.itemTouchHelper = boundedHelper
         listView.allowReorder(true)
         return fragmentView
     }
@@ -102,6 +110,193 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
     override fun isSupportEdgeToEdge(): Boolean = true
 
     override fun getTitle(): CharSequence = getString(R.string.IBagramNavBarTitle)
+
+    private fun findActiveSectionPositionRange(): IntRange? {
+        val adapter = listView?.adapter ?: return null
+        if (reorderSectionId < 0) return null
+        var first = -1
+        var last = -1
+        for (i in 0 until adapter.itemCount) {
+            if (adapter.getReorderSectionId(i) == reorderSectionId) {
+                if (first < 0) first = i
+                last = i
+            }
+        }
+        return if (first >= 0 && last >= first) first..last else null
+    }
+
+    private fun computeActiveSectionBounds(rv: RecyclerView): Pair<Float, Float>? {
+        val range = findActiveSectionPositionRange() ?: return null
+        val lm = rv.layoutManager
+        val firstView = lm?.findViewByPosition(range.first)
+        val lastView = lm?.findViewByPosition(range.last)
+        var minTop = firstView?.top?.toFloat() ?: Float.MAX_VALUE
+        var maxBottom = lastView?.bottom?.toFloat() ?: Float.MIN_VALUE
+        if (minTop == Float.MAX_VALUE || maxBottom == Float.MIN_VALUE) {
+            for (i in 0 until rv.childCount) {
+                val child = rv.getChildAt(i)
+                val pos = rv.getChildAdapterPosition(child)
+                if (pos in range) {
+                    if (child.top < minTop) minTop = child.top.toFloat()
+                    if (child.bottom > maxBottom) maxBottom = child.bottom.toFloat()
+                }
+            }
+        }
+        if (minTop >= maxBottom) return null
+        return minTop to maxBottom
+    }
+
+    private fun computeActiveCardBounds(rv: RecyclerView): Pair<Float, Float>? {
+        val range = findActiveSectionPositionRange() ?: return null
+        val sectionBounds = computeActiveSectionBounds(rv) ?: return null
+        val headerView = if (range.first > 0) rv.layoutManager?.findViewByPosition(range.first - 1) else null
+        val cardTop = if (headerView != null) minOf(headerView.top.toFloat(), sectionBounds.first) else sectionBounds.first
+        return cardTop to sectionBounds.second
+    }
+
+    /**
+     * Keeps the Active Tabs rounded card solid and unbroken behind rows while dragging,
+     * preventing RecyclerListView's dynamic section bounds from shrinking or exposing black gaps.
+     */
+    private inner class ActiveSectionDragBackdropDecoration : RecyclerView.ItemDecoration() {
+        private val rect = RectF()
+
+        override fun onDraw(c: Canvas, parent: RecyclerView, state: RecyclerView.State) {
+            if (!isDraggingActiveTab) return
+            val bounds = computeActiveCardBounds(parent) ?: return
+            val inset = dp(12f).toFloat()
+            rect.set(
+                parent.paddingLeft + inset,
+                bounds.first,
+                parent.width - parent.paddingRight - inset,
+                bounds.second,
+            )
+            if (rect.width() <= 0f || rect.height() <= 0f) return
+            val radius = dp(16f).toFloat()
+            RecyclerListView.drawBackgroundRect(c, rect, radius, radius, 1f, resourceProvider)
+        }
+    }
+
+    private inner class BoundedNavReorderCallback : ItemTouchHelper.Callback() {
+
+        override fun isLongPressDragEnabled(): Boolean = true
+
+        override fun isItemViewSwipeEnabled(): Boolean = false
+
+        override fun getMovementFlags(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder): Int {
+            val pos = viewHolder.adapterPosition
+            val adapter = listView?.adapter
+            return if (
+                pos != RecyclerView.NO_POSITION &&
+                adapter != null &&
+                adapter.isReorderItem(pos) &&
+                adapter.getReorderSectionId(pos) == reorderSectionId
+            ) {
+                makeMovementFlags(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0)
+            } else {
+                makeMovementFlags(0, 0)
+            }
+        }
+
+        override fun canDropOver(
+            recyclerView: RecyclerView,
+            current: RecyclerView.ViewHolder,
+            target: RecyclerView.ViewHolder,
+        ): Boolean {
+            val adapter = listView?.adapter ?: return false
+            val fromPos = current.adapterPosition
+            val toPos = target.adapterPosition
+            if (fromPos == RecyclerView.NO_POSITION || toPos == RecyclerView.NO_POSITION) return false
+            return adapter.isReorderItem(fromPos) &&
+                adapter.isReorderItem(toPos) &&
+                adapter.getReorderSectionId(fromPos) == reorderSectionId &&
+                adapter.getReorderSectionId(toPos) == reorderSectionId
+        }
+
+        override fun onMove(
+            recyclerView: RecyclerView,
+            viewHolder: RecyclerView.ViewHolder,
+            target: RecyclerView.ViewHolder,
+        ): Boolean {
+            val adapter = listView?.adapter ?: return false
+            val fromPos = viewHolder.adapterPosition
+            val toPos = target.adapterPosition
+            if (fromPos == RecyclerView.NO_POSITION || toPos == RecyclerView.NO_POSITION) return false
+            if (!adapter.isReorderItem(fromPos) ||
+                adapter.getReorderSectionId(fromPos) != reorderSectionId ||
+                adapter.getReorderSectionId(toPos) != reorderSectionId
+            ) {
+                return false
+            }
+            adapter.swapElements(fromPos, toPos)
+            viewHolder.itemView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            recyclerView.invalidate()
+            return true
+        }
+
+        override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {}
+
+        override fun interpolateOutOfBoundsScroll(
+            recyclerView: RecyclerView,
+            viewSize: Int,
+            viewSizeOutOfBounds: Int,
+            totalSize: Int,
+            msSinceStartScroll: Long,
+        ): Int = 0
+
+        override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+            if (viewHolder != null) {
+                listView?.hideSelector(false)
+            }
+            if (actionState == ItemTouchHelper.ACTION_STATE_IDLE) {
+                listView?.adapter?.reorderDone()
+            } else if (actionState == ItemTouchHelper.ACTION_STATE_DRAG && viewHolder != null) {
+                listView?.cancelClickRunnables(false)
+                isDraggingActiveTab = true
+                (viewHolder.itemView as? NavTabCell)?.setDragging(true)
+                viewHolder.itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                listView?.invalidate()
+            }
+            super.onSelectedChanged(viewHolder, actionState)
+        }
+
+        override fun onChildDraw(
+            c: Canvas,
+            recyclerView: RecyclerView,
+            viewHolder: RecyclerView.ViewHolder,
+            dX: Float,
+            dY: Float,
+            actionState: Int,
+            isCurrentlyActive: Boolean,
+        ) {
+            if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
+                val bounds = computeActiveSectionBounds(recyclerView)
+                val clampedDy = if (bounds != null) {
+                    val itemTop = viewHolder.itemView.top.toFloat()
+                    val itemHeight = viewHolder.itemView.height.toFloat()
+                    val minDy = bounds.first - itemTop
+                    val maxDy = (bounds.second - itemHeight) - itemTop
+                    dY.coerceIn(minOf(minDy, maxDy), maxOf(minDy, maxDy))
+                } else {
+                    0f
+                }
+                super.onChildDraw(c, recyclerView, viewHolder, 0f, clampedDy, actionState, isCurrentlyActive)
+                recyclerView.invalidate()
+                return
+            }
+            super.onChildDraw(c, recyclerView, viewHolder, dX, dY, actionState, isCurrentlyActive)
+        }
+
+        override fun clearView(recyclerView: RecyclerView, viewHolder: RecyclerView.ViewHolder) {
+            super.clearView(recyclerView, viewHolder)
+            viewHolder.itemView.translationX = 0f
+            viewHolder.itemView.translationY = 0f
+            (viewHolder.itemView as? NavTabCell)?.setDragging(false)
+            isDraggingActiveTab = false
+            recyclerView.invalidateItemDecorations()
+            recyclerView.invalidate()
+        }
+    }
 
     override fun fillItems(items: ArrayList<UItem>, adapter: UniversalAdapter) {
         previewView?.let { preview ->
@@ -570,6 +765,13 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
 
         private var needDivider = false
         private var twoLines = false
+        private var dragging = false
+        private val dragBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val dragStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dpf2(0.75f)
+        }
+        private val dragRect = RectF()
 
         init {
             setWillNotDraw(false)
@@ -625,11 +827,26 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
             updateColors()
         }
 
+        fun setDragging(isDragging: Boolean) {
+            if (dragging == isDragging) return
+            dragging = isDragging
+            elevation = if (isDragging) dp(4f).toFloat() else 0f
+            translationZ = if (isDragging) dp(2f).toFloat() else 0f
+            invalidate()
+        }
+
         override fun updateColors() {
             titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider))
             subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourcesProvider))
             dragHandle.colorFilter = PorterDuffColorFilter(Theme.getColor(Theme.key_stickers_menu, resourcesProvider), PorterDuff.Mode.SRC_IN)
             val isDark = resourcesProvider?.isDark ?: Theme.isCurrentThemeDark()
+            val cardBg = Theme.getColor(Theme.key_windowBackgroundWhite, resourcesProvider)
+            dragBgPaint.color = if (isDark) {
+                ColorUtils.blendARGB(cardBg, Color.WHITE, 0.08f)
+            } else {
+                ColorUtils.blendARGB(cardBg, Color.BLACK, 0.025f)
+            }
+            dragStrokePaint.color = if (isDark) 0x22FFFFFF else 0x16000000
             iconBackground.setDrawBorder(isDark)
             actionBadge.updateColors()
             invalidate()
@@ -652,7 +869,11 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
             listView: UniversalRecyclerView,
             onAction: (() -> Unit)?,
         ) {
+            val hadDivider = needDivider
             needDivider = divider
+            if (!active && dragging) {
+                setDragging(false)
+            }
             iconBackground.setColor(tab.iconColorTop, tab.iconColorBottom)
             iconView.setImageResource(tab.iconRes)
             titleView.text = getString(tab.titleRes)
@@ -666,7 +887,7 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
             twoLines = !subtitleText.isNullOrEmpty()
             subtitleView.text = subtitleText.orEmpty()
             subtitleView.visibility = if (twoLines) View.VISIBLE else View.GONE
-            if (hadTwoLines != twoLines) {
+            if (hadTwoLines != twoLines || hadDivider != needDivider) {
                 requestLayout()
             }
 
@@ -703,7 +924,14 @@ class IBagramNavBarSettingsActivity : UniversalFragment() {
         }
 
         override fun onDraw(canvas: Canvas) {
-            if (needDivider) {
+            if (dragging) {
+                val insetH = dpf2(2f)
+                val insetV = dpf2(1f)
+                dragRect.set(insetH, insetV, measuredWidth - insetH, measuredHeight - insetV)
+                val r = dp(14f).toFloat()
+                canvas.drawRoundRect(dragRect, r, r, dragBgPaint)
+                canvas.drawRoundRect(dragRect, r, r, dragStrokePaint)
+            } else if (needDivider) {
                 val left = (row.left + textColumn.left).toFloat().coerceAtLeast(dp(64f).toFloat())
                 canvas.drawLine(left, measuredHeight - 1f, measuredWidth.toFloat(), measuredHeight - 1f, Theme.dividerPaint)
             }

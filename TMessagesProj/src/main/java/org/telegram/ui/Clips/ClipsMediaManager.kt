@@ -31,7 +31,7 @@ object ClipsMediaManager {
 
     data class PreloadTarget(
         val videoDocument: TLRPC.Document,
-        val manifestDocument: TLRPC.Document?,
+        val manifestDocuments: List<TLRPC.Document>,
         val alreadyCached: Boolean,
     )
 
@@ -104,7 +104,7 @@ object ClipsMediaManager {
     }
 
     /**
-     * Resolves the exact video document (and optional HLS manifest) to preload for [clip]
+     * Resolves the exact video document (and any uncached HLS manifests) to preload for [clip]
      * under [qualityMode].
      */
     fun resolvePreloadTarget(
@@ -116,7 +116,7 @@ object ClipsMediaManager {
         val qualities = getClipQualities(currentAccount, clip)
         if (qualities.isEmpty()) {
             val cached = isDocumentCached(loader, clip.document)
-            return PreloadTarget(clip.document, null, cached)
+            return PreloadTarget(clip.document, emptyList(), cached)
         }
 
         if (qualityMode == ClipsPreferences.QUALITY_AUTO) {
@@ -126,13 +126,25 @@ object ClipsMediaManager {
             if (originalCached != null) {
                 return PreloadTarget(
                     videoDocument = originalCached.getDownloadDocument() ?: clip.document,
-                    manifestDocument = null,
+                    manifestDocuments = emptyList(),
                     alreadyCached = true,
                 )
             }
 
             val hlsQualities = qualities.filter { q -> q.uris.any { it.manifestDocument != null } }
             if (hlsQualities.isNotEmpty()) {
+                // Collect every tiny (~1-3 KB) uncached HLS .m3u8 manifest so ExoPlayer ABR never stalls on manifest fetch
+                val uncachedManifests = ArrayList<TLRPC.Document>()
+                val seenManifestIds = HashSet<Long>()
+                for (q in hlsQualities) {
+                    for (uri in q.uris) {
+                        val manifest = uri.manifestDocument ?: continue
+                        if (!uri.isManifestCached() && seenManifestIds.add(manifest.id)) {
+                            uncachedManifests.add(manifest)
+                        }
+                    }
+                }
+
                 val autoCap = if (ApplicationLoader.isConnectedToWiFi() && !ApplicationLoader.isConnectionSlow()) {
                     ClipsPreferences.QUALITY_720P
                 } else {
@@ -143,11 +155,10 @@ object ClipsMediaManager {
                     ?: preferredQuality.uris.firstOrNull { it.manifestDocument != null }
                     ?: preferredQuality.uris.firstOrNull()
                 if (preferredUri != null && preferredUri.document != null) {
-                    val manifest = preferredUri.manifestDocument
-                    val cached = preferredUri.isCached() && (manifest == null || preferredUri.isManifestCached())
+                    val cached = preferredUri.isCached() && uncachedManifests.isEmpty()
                     return PreloadTarget(
                         videoDocument = preferredUri.document,
-                        manifestDocument = if (preferredUri.isManifestCached()) null else manifest,
+                        manifestDocuments = uncachedManifests,
                         alreadyCached = cached,
                     )
                 }
@@ -157,11 +168,11 @@ object ClipsMediaManager {
             if (fallbackUri != null && fallbackUri.document != null) {
                 return PreloadTarget(
                     videoDocument = fallbackUri.document,
-                    manifestDocument = null,
+                    manifestDocuments = emptyList(),
                     alreadyCached = fallbackUri.isCached(),
                 )
             }
-            return PreloadTarget(clip.document, null, isDocumentCached(loader, clip.document))
+            return PreloadTarget(clip.document, emptyList(), isDocumentCached(loader, clip.document))
         }
 
         val chosen = selectQuality(qualities, qualityMode)
@@ -169,12 +180,30 @@ object ClipsMediaManager {
         if (chosenUri != null && chosenUri.document != null) {
             return PreloadTarget(
                 videoDocument = chosenUri.document,
-                manifestDocument = null,
+                manifestDocuments = emptyList(),
                 alreadyCached = chosenUri.isCached(),
             )
         }
 
-        return PreloadTarget(clip.document, null, isDocumentCached(loader, clip.document))
+        return PreloadTarget(clip.document, emptyList(), isDocumentCached(loader, clip.document))
+    }
+
+    /**
+     * Kickstarts high-priority stream loading for an incoming clip (e.g. during snap deceleration)
+     * so initial video chunks are already arriving by the time [VideoPlayer] attaches.
+     */
+    fun kickstartStream(currentAccount: Int, clip: ClipItem) {
+        val prefs = ClipsPreferences.getInstance(currentAccount)
+        val loader = FileLoader.getInstance(currentAccount)
+        val target = resolvePreloadTarget(currentAccount, clip, prefs.videoQuality)
+        for (manifest in target.manifestDocuments) {
+            if (!isDocumentCached(loader, manifest)) {
+                loader.loadFile(manifest, clip.messageObject, FileLoader.PRIORITY_HIGH, 0)
+            }
+        }
+        if (!target.alreadyCached) {
+            loader.startVideoStream(target.videoDocument, clip.messageObject)
+        }
     }
 
     /**
@@ -220,6 +249,22 @@ object ClipsMediaManager {
                 ?: resolvePreloadTarget(currentAccount, clip, qualityMode).videoDocument
         }
 
+        return prepareDirectFallback(currentAccount, player, clip, resetPosition, autoPlay)
+    }
+
+    /**
+     * Direct progressive playback fallback bypassing HLS/alt_documents.
+     * Used when adaptive HLS or an alternative quality stream fails with a decode/network error.
+     */
+    fun prepareDirectFallback(
+        currentAccount: Int,
+        player: VideoPlayer,
+        clip: ClipItem,
+        resetPosition: Boolean = true,
+        autoPlay: Boolean = true,
+    ): TLRPC.Document {
+        val loader = FileLoader.getInstance(currentAccount)
+        val doc = clip.document
         var localFile = loader.getPathToAttach(doc, false)
         if (localFile == null || !localFile.exists()) {
             localFile = loader.getPathToAttach(doc, true)
@@ -374,15 +419,20 @@ class ClipsPreloader(private val currentAccount: Int) {
             return
         }
 
-        // Cancel stale video preloads that fell outside the new window immediately.
+        // Keep window [currentPosition - 1 .. currentPosition + count] protected from cancellation
+        // so swiping back to the immediately previous clip stays warm.
         val qualityMode = prefs.videoQuality
-        val desiredVideoDocIds = HashSet<Long>(count * 2)
-        val desiredManifestDocIds = HashSet<Long>(count * 2)
+        val desiredVideoDocIds = HashSet<Long>((count + 2) * 2)
+        val desiredManifestDocIds = HashSet<Long>((count + 2) * 4)
+        val keepStart = maxOf(0, currentPosition - 1)
         val endIdx = minOf(items.size - 1, currentPosition + count)
-        for (idx in (currentPosition + 1)..endIdx) {
+        for (idx in keepStart..endIdx) {
+            if (idx == currentPosition) continue
             val target = ClipsMediaManager.resolvePreloadTarget(currentAccount, items[idx], qualityMode)
             desiredVideoDocIds.add(target.videoDocument.id)
-            target.manifestDocument?.let { desiredManifestDocIds.add(it.id) }
+            for (manifest in target.manifestDocuments) {
+                desiredManifestDocIds.add(manifest.id)
+            }
         }
         cancelOutsideWindow(desiredVideoDocIds, desiredManifestDocIds, activePlayingDocId, protectedDocId)
 
@@ -426,8 +476,17 @@ class ClipsPreloader(private val currentAccount: Int) {
         val loader = FileLoader.getInstance(currentAccount)
 
         val endIdx = minOf(items.size - 1, currentPosition + count)
-        val desiredVideoDocIds = HashSet<Long>(count * 2)
-        val desiredManifestDocIds = HashSet<Long>(count * 2)
+        val desiredVideoDocIds = HashSet<Long>((count + 2) * 2)
+        val desiredManifestDocIds = HashSet<Long>((count + 2) * 4)
+
+        // Protect immediately previous clip's active preload (if any) without re-starting new downloads for it
+        if (currentPosition - 1 in items.indices) {
+            val prevTarget = ClipsMediaManager.resolvePreloadTarget(currentAccount, items[currentPosition - 1], qualityMode)
+            desiredVideoDocIds.add(prevTarget.videoDocument.id)
+            for (manifest in prevTarget.manifestDocuments) {
+                desiredManifestDocIds.add(manifest.id)
+            }
+        }
 
         for (idx in (currentPosition + 1)..endIdx) {
             val item = items[idx]
@@ -435,8 +494,7 @@ class ClipsPreloader(private val currentAccount: Int) {
             val priority = if (offset == 1) FileLoader.PRIORITY_NORMAL_UP else FileLoader.PRIORITY_NORMAL
             val target = ClipsMediaManager.resolvePreloadTarget(currentAccount, item, qualityMode)
 
-            val manifestDoc = target.manifestDocument
-            if (manifestDoc != null) {
+            for (manifestDoc in target.manifestDocuments) {
                 desiredManifestDocIds.add(manifestDoc.id)
                 if (!ClipsMediaManager.isDocumentCached(loader, manifestDoc)) {
                     activeManifestPreloads[manifestDoc.id] = manifestDoc
@@ -514,6 +572,6 @@ class ClipsPreloader(private val currentAccount: Int) {
     }
 
     companion object {
-        private const val FIRST_FRAME_GRACE_MS = 450L
+        private const val FIRST_FRAME_GRACE_MS = 300L
     }
 }

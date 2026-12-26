@@ -37,10 +37,12 @@ import org.telegram.messenger.LocaleController
 import org.telegram.messenger.MediaController
 import org.telegram.messenger.MediaDataController
 import org.telegram.messenger.MessageObject
+import org.telegram.messenger.MessagesController
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.R
 import org.telegram.messenger.SendMessagesHelper
 import org.telegram.messenger.UserConfig
+import org.telegram.tgnet.ConnectionsManager
 import org.telegram.tgnet.TLRPC
 import org.telegram.ui.ActionBar.ActionBar
 import org.telegram.ui.ActionBar.AlertDialog
@@ -107,6 +109,10 @@ class ClipsActivity : BaseFragment(),
     private var activePageView: ClipPageView? = null
     private var activePlayingDocId: Long = 0L
     private var appliedVideoQuality: Int = ClipsPreferences.QUALITY_AUTO
+    private var errorRecoveryClipKey: String? = null
+    private var errorRecoveryStage: Int = 0
+    private var refreshMessageReqId: Int = -1
+    private var lastKickstartedClipKey: String? = null
     private var currentTab = 0
     private var currentPosition = RecyclerView.NO_POSITION
     private var statusBarHeight = 0
@@ -344,9 +350,12 @@ class ClipsActivity : BaseFragment(),
             }
 
             override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
-                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
-                    updateActiveClipFromSnap()
-                    glassEngine.invalidate()
+                when (newState) {
+                    RecyclerView.SCROLL_STATE_SETTLING -> kickstartIncomingClipStream()
+                    RecyclerView.SCROLL_STATE_IDLE -> {
+                        updateActiveClipFromSnap()
+                        glassEngine.invalidate()
+                    }
                 }
             }
         })
@@ -783,6 +792,28 @@ class ClipsActivity : BaseFragment(),
         }
     }
 
+    private fun cancelPendingRefreshRequest() {
+        if (refreshMessageReqId != -1) {
+            ConnectionsManager.getInstance(currentAccount).cancelRequest(refreshMessageReqId, false)
+            refreshMessageReqId = -1
+        }
+    }
+
+    private fun kickstartIncomingClipStream() {
+        if (destroyed || !isResumed) return
+        val lm = layoutManager ?: return
+        val snap = snapHelper ?: return
+        val items = feedController.getItems(currentTab)
+        if (items.isEmpty()) return
+        val snapView = snap.findSnapView(lm) ?: return
+        val pos = lm.getPosition(snapView)
+        if (pos == RecyclerView.NO_POSITION || pos == currentPosition || pos !in items.indices) return
+        val incoming = items[pos]
+        if (lastKickstartedClipKey == incoming.uniqueKey) return
+        lastKickstartedClipKey = incoming.uniqueKey
+        ClipsMediaManager.kickstartStream(currentAccount, incoming)
+    }
+
     private fun updateActiveClipFromSnap() {
         val rv = recyclerView ?: return
         val lm = layoutManager ?: return
@@ -812,12 +843,19 @@ class ClipsActivity : BaseFragment(),
         val pageView = lm.findViewByPosition(position) as? ClipPageView ?: return
         val item = items[position]
 
+        cancelPendingRefreshRequest()
+        errorRecoveryClipKey = item.uniqueKey
+        errorRecoveryStage = 0
+        lastKickstartedClipKey = item.uniqueKey
+
         activePageView?.takeIf { it !== pageView }?.apply {
             setVideoFirstFrameRendered(false)
+            setBuffering(false)
             updateProgress(0f, 0f, 0L)
             setPausedState(false)
         }
         activePageView = pageView
+        pageView.setBuffering(false)
         pageView.setControlsVisible(!clearMode, animated = false)
 
         val player = ensureVideoPlayer()
@@ -943,11 +981,13 @@ class ClipsActivity : BaseFragment(),
         }
 
     private fun stopActivePlayback(release: Boolean) {
+        cancelPendingRefreshRequest()
         AndroidUtilities.cancelRunOnUIThread(progressTicker)
         if (speedBoostActive) {
             speedBoostActive = false
             updateSpeedBadge(false)
         }
+        activePageView?.setBuffering(false)
         activePageView?.setVideoFirstFrameRendered(false)
         videoPlayer?.let { player ->
             player.setPlaybackSpeed(1.0f)
@@ -1002,34 +1042,142 @@ class ClipsActivity : BaseFragment(),
         }
     }
 
+    private fun recreatePlayerForPage(page: ClipPageView): VideoPlayer {
+        videoPlayer?.let { old ->
+            old.setTextureView(null)
+            old.releasePlayer(true)
+            videoPlayer = null
+        }
+        return ensureVideoPlayer().apply {
+            setTextureView(page.textureView)
+            setLooping(!preferences.isAutoScrollEnabled)
+            setPlaybackSpeed(if (speedBoostActive) 2.0f else 1.0f)
+        }
+    }
+
+    private fun recoverFromPlaybackError() {
+        if (destroyed || !isResumed) return
+        val page = activePageView ?: return
+        val item = page.boundItem ?: return
+        if (errorRecoveryClipKey != item.uniqueKey) {
+            errorRecoveryClipKey = item.uniqueKey
+            errorRecoveryStage = 0
+        }
+        when (errorRecoveryStage) {
+            0 -> {
+                // Stage 1: bypass HLS / alt_documents and retry direct progressive stream of original document
+                errorRecoveryStage = 1
+                page.setBuffering(true)
+                val freshPlayer = recreatePlayerForPage(page)
+                activePlayingDocId = ClipsMediaManager.prepareDirectFallback(currentAccount, freshPlayer, item).id
+            }
+            1 -> {
+                // Stage 2: refresh message from Telegram to renew expired file_reference / alt_documents
+                errorRecoveryStage = 2
+                refreshClipAndRetry(item, page)
+            }
+            else -> {
+                page.setBuffering(false)
+            }
+        }
+    }
+
+    private fun refreshClipAndRetry(item: ClipItem, page: ClipPageView) {
+        cancelPendingRefreshRequest()
+        val mc = MessagesController.getInstance(currentAccount)
+        val cachedChat = mc.getChat(item.channelId)
+        val bestChat = when {
+            cachedChat != null && !cachedChat.min && cachedChat.access_hash != 0L -> cachedChat
+            item.chat != null && !item.chat.min && item.chat.access_hash != 0L -> item.chat
+            else -> cachedChat ?: item.chat
+        }
+        val inputChannel = bestChat?.let { MessagesController.getInputChannel(it) }
+        if (inputChannel == null || inputChannel is TLRPC.TL_inputChannelEmpty) {
+            page.setBuffering(false)
+            return
+        }
+        val expectedKey = item.uniqueKey
+        val expectedTab = currentTab
+        val expectedPos = currentPosition
+        val req = TLRPC.TL_channels_getMessages().apply {
+            channel = inputChannel
+            id.add(item.messageId)
+        }
+        page.setBuffering(true)
+        refreshMessageReqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req) { response, _ ->
+            AndroidUtilities.runOnUIThread {
+                refreshMessageReqId = -1
+                if (destroyed || !isResumed) return@runOnUIThread
+                if (activePageView !== page || page.boundItem?.uniqueKey != expectedKey) return@runOnUIThread
+                if (response is TLRPC.messages_Messages) {
+                    mc.putUsers(response.users, false)
+                    mc.putChats(response.chats, false)
+                    val refreshedMsg = response.messages?.firstOrNull {
+                        it != null && it !is TLRPC.TL_messageEmpty && it.id == item.messageId
+                    }
+                    val refreshedChat = response.chats?.firstOrNull { it != null && it.id == item.channelId } ?: bestChat
+                    val refreshedItem = ClipItem.fromMessage(currentAccount, refreshedMsg, refreshedChat, item.fromForYou)
+                    if (refreshedItem != null) {
+                        refreshedItem.recommendationId = item.recommendationId
+                        refreshedItem.recommendationRank = item.recommendationRank
+                        refreshedItem.isDiscoverySource = item.isDiscoverySource
+                        refreshedItem.isSavedToFavorites = item.isSavedToFavorites
+                        val tabItems = feedController.getItems(expectedTab)
+                        if (expectedPos in tabItems.indices && tabItems[expectedPos].uniqueKey == expectedKey) {
+                            tabItems[expectedPos] = refreshedItem
+                        }
+                        val freshPlayer = recreatePlayerForPage(page)
+                        activePlayingDocId = ClipsMediaManager.prepareDirectFallback(currentAccount, freshPlayer, refreshedItem).id
+                        return@runOnUIThread
+                    }
+                }
+                page.setBuffering(false)
+            }
+        }
+    }
+
     private val mainPlayerDelegate = object : VideoPlayer.VideoPlayerDelegate {
         override fun onStateChanged(playWhenReady: Boolean, playbackState: Int) {
-            if (playbackState == Player.STATE_READY && playWhenReady) {
-                restartProgressTicker()
-                glassEngine.invalidate()
-            } else if (playbackState == Player.STATE_ENDED) {
-                watchSessionMaxProgress = 1f
-                watchSessionLoops++
-                if (!watchSessionMarkedWatched) {
-                    watchSessionMarkedWatched = true
-                    watchSessionItem?.let { feedController.onClipMarkedWatched(it) }
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    activePageView?.setBuffering(playWhenReady && isResumed)
                 }
-                val player = videoPlayer ?: return
-                if (preferences.isAutoScrollEnabled && !isScrubbing && commentsOverlay?.isShowing != true) {
-                    val next = currentPosition + 1
-                    val rv = recyclerView
-                    if (next < feedController.getItems(currentTab).size && rv != null) {
-                        rv.smoothScrollToPosition(next)
-                    } else {
-                        player.seekTo(0)
-                        player.play()
+                Player.STATE_READY -> {
+                    activePageView?.setBuffering(false)
+                    if (playWhenReady) {
+                        restartProgressTicker()
+                        glassEngine.invalidate()
                     }
+                }
+                Player.STATE_ENDED -> {
+                    activePageView?.setBuffering(false)
+                    watchSessionMaxProgress = 1f
+                    watchSessionLoops++
+                    if (!watchSessionMarkedWatched) {
+                        watchSessionMarkedWatched = true
+                        watchSessionItem?.let { feedController.onClipMarkedWatched(it) }
+                    }
+                    val player = videoPlayer ?: return
+                    if (preferences.isAutoScrollEnabled && !isScrubbing && commentsOverlay?.isShowing != true) {
+                        val next = currentPosition + 1
+                        val rv = recyclerView
+                        if (next < feedController.getItems(currentTab).size && rv != null) {
+                            rv.smoothScrollToPosition(next)
+                        } else {
+                            player.seekTo(0)
+                            player.play()
+                        }
+                    }
+                }
+                Player.STATE_IDLE -> {
+                    activePageView?.setBuffering(false)
                 }
             }
         }
 
         override fun onError(player: VideoPlayer?, e: Exception?) {
-            // Keep thumbnail visible cleanly on decode/network errors
+            if (player != null && player !== videoPlayer) return
+            recoverFromPlaybackError()
         }
 
         override fun onVideoSizeChanged(width: Int, height: Int, unappliedRotationDegrees: Int, pixelWidthHeightRatio: Float) {
@@ -1041,6 +1189,7 @@ class ClipsActivity : BaseFragment(),
         }
 
         override fun onRenderedFirstFrame() {
+            activePageView?.setBuffering(false)
             activePageView?.setVideoFirstFrameRendered(true)
             preloader.onActiveFirstFrameRendered()
             glassEngine.invalidate()
@@ -1733,6 +1882,7 @@ class ClipsActivity : BaseFragment(),
     override fun onFragmentDestroy() {
         flushWatchSession()
         destroyed = true
+        cancelPendingRefreshRequest()
         preloader.cancelAll(
             exceptDocId = if (handingOffToPip) activePlayingDocId else 0L,
             protectedDocId = pendingSaveDoc?.id ?: 0L,

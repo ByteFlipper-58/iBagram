@@ -53,6 +53,7 @@ import org.telegram.ui.Components.AvatarDrawable
 import org.telegram.ui.Components.BackupImageView
 import org.telegram.ui.Components.CubicBezierInterpolator
 import org.telegram.ui.Components.LayoutHelper
+import org.telegram.ui.Components.RadialProgressView
 import org.telegram.ui.Components.ScaleStateListAnimator
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable
@@ -93,6 +94,17 @@ class ClipPageView(
 
     private val centerPlayIndicator: FrameLayout
     private val centerPlayIcon: ImageView
+    private val bufferingSpinner: RadialProgressView
+    private var bufferingRequested = false
+    private val showBufferingRunnable = Runnable {
+        if (!bufferingRequested) return@Runnable
+        bufferingSpinner.animate().cancel()
+        if (bufferingSpinner.visibility != VISIBLE) {
+            bufferingSpinner.alpha = 0f
+            bufferingSpinner.visibility = VISIBLE
+        }
+        bufferingSpinner.animate().alpha(1f).setDuration(180).start()
+    }
 
     private val controlsContainer: FrameLayout
     private val actionRail: LinearLayout
@@ -223,6 +235,14 @@ class ClipPageView(
             addView(centerPlayIcon, LayoutHelper.createFrame(28, 28, Gravity.CENTER))
         }
         addView(centerPlayIndicator, LayoutHelper.createFrame(58, 58, Gravity.CENTER))
+
+        bufferingSpinner = RadialProgressView(context).apply {
+            setSize(dp(32))
+            setProgressColor(0xD9FFFFFF.toInt())
+            alpha = 0f
+            visibility = GONE
+        }
+        addView(bufferingSpinner, LayoutHelper.createFrame(44, 44, Gravity.CENTER))
 
         // Gestures: single tap, double tap, long-press 2x speed hold, pinch Clear Mode
         val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -736,6 +756,7 @@ class ClipPageView(
         textureView.alpha = 0f
         thumbView.visibility = VISIBLE
         thumbView.alpha = 1f
+        setBuffering(false)
 
         val thumb = FileLoader.getClosestPhotoSizeWithSize(item.document.thumbs, 320)
         val stripped = FileLoader.getClosestPhotoSizeWithSize(item.document.thumbs, 40, true, thumb, false)
@@ -798,7 +819,10 @@ class ClipPageView(
         item.isSavedToFavorites = isSaved
         updateBookmarkState(isSaved, animated = false)
 
-        val commentAlpha = if (item.hasCommentsEnabled) 1f else 0.45f
+        val replies = item.messageObject.messageOwner?.replies
+        val chatFull = mc.getChatFull(item.channelId)
+        val definitelyNoComments = replies != null && !replies.comments && chatFull != null && chatFull.linked_chat_id == 0L
+        val commentAlpha = if (definitelyNoComments) 0.45f else 1f
         commentIcon.alpha = commentAlpha
         commentCount.alpha = commentAlpha
 
@@ -1020,9 +1044,30 @@ class ClipPageView(
     fun setVideoFirstFrameRendered(rendered: Boolean) {
         textureView.animate().cancel()
         if (rendered) {
+            setBuffering(false)
             textureView.animate().alpha(1f).setDuration(140).start()
         } else {
             textureView.alpha = 0f
+        }
+    }
+
+    fun setBuffering(buffering: Boolean) {
+        if (bufferingRequested == buffering) return
+        bufferingRequested = buffering
+        AndroidUtilities.cancelRunOnUIThread(showBufferingRunnable)
+        if (buffering) {
+            AndroidUtilities.runOnUIThread(showBufferingRunnable, 550L)
+        } else {
+            bufferingSpinner.animate().cancel()
+            if (bufferingSpinner.visibility == VISIBLE) {
+                bufferingSpinner.animate()
+                    .alpha(0f)
+                    .setDuration(140)
+                    .withEndAction {
+                        if (!bufferingRequested) bufferingSpinner.visibility = GONE
+                    }
+                    .start()
+            }
         }
     }
 
@@ -1140,6 +1185,7 @@ class ClipPageView(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        setBuffering(false)
         cancelLikeLongPress()
         likeIconSlot.visibility = VISIBLE
         cancelShareLongPress()
